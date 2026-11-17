@@ -857,7 +857,7 @@ impl Router {
                     }
                 }
             }
-            let res = self.to_node(&url, self.client.post(format!("{url}/v1/chat/completions"))).json(body).send().await;
+            let res = self.to_node(&url, self.client.post(format!("{url}/v1/chat/completions"))).json(&*self.cfg.served(&url, body)).send().await;
             let resp = match res {
                 Ok(r) => r,
                 Err(e) if e.is_connect() => {
@@ -914,7 +914,7 @@ impl Router {
 
     /// One completion on one named node, outside placement (warming an expert's prefix into its cache).
     pub async fn chat_on(&self, url: &str, body: &Value) -> Result<Turn> {
-        let r = self.to_node(&url, self.client.post(format!("{url}/v1/chat/completions"))).json(body).send().await?;
+        let r = self.to_node(&url, self.client.post(format!("{url}/v1/chat/completions"))).json(&*self.cfg.served(url, body)).send().await?;
         let status = r.status();
         let text = r.bytes().await?;
         if !status.is_success() {

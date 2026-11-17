@@ -68,11 +68,15 @@ pub enum Outcome {
 const UNKNOWN_TOOL_ROUNDS: usize = 3;
 /// A model making the same calls (names and arguments) again and again is a harness bug until shown otherwise
 /// (dad 2026-11-11; that day a goldfish ran one `ls | grep` 335 times because it saw every result one turn late).
-/// At REPEAT_WARN in a row the journal says so, loudly, and nothing else changes: the model is not steered away,
-/// which would hide the bug. A goldfish at REPEAT_GOLDFISH is ended with an error for its elephant, so a bug not
-/// found yet cannot hold a node for hours.
+/// At REPEAT_WARN in a row the journal says so, loudly. Looking for the bug does not stop the loop, and a loop holds
+/// a node for hours (pod 2026-11-17: a librarian thread on the DeepSeek pair, no goldfish, made one call in 293
+/// turns, a fixed point of greedy decoding). So the repeat guard acts on every thread: at the config's
+/// `repeat_nudge` (5) in a row the next request says so in one line (`repeat_note`), and at `repeat_end` (20) the
+/// thread is ended with that reason, the turn's calls not run (`repeat_over`). The journal names the thread, the
+/// call and the count each time, so the bug behind a loop is still there to find.
 const REPEAT_WARN: usize = 3;
-const REPEAT_GOLDFISH: usize = 20;
+/// How FreeFitty's own notes to the model begin (a cut-off reply, the repeat guard's line).
+const NOTE: &str = "[FreeFitty]";
 /// Turns cut off at the output limit with no whole tool call that a slice answers with a note and goes on.
 const CUT_OFF_ROUNDS: usize = 2;
 
@@ -330,6 +334,13 @@ impl Engine {
 
         let prefix = prefix(&self.system, &self.store, &meta)?;
         let history = self.store.messages(thread)?;
+        // the repeat guard's line, once, behind the results of the turn that made the same calls again: stored with
+        // them, so the transcript holds what the model was shown
+        let all: Vec<&Value> = history.iter().chain(&new_messages).collect();
+        if let Some((note, call)) = repeat_note(&all, self.cfg.repeat_nudge, self.cfg.repeat_end, meta.goldfish_of.is_some()) {
+            tracing::warn!("{thread}: the same call {} times in a row: {call}; the next request tells the model so", self.cfg.repeat_nudge);
+            new_messages.push(note);
+        }
         let tools = self.tools.current().await;
         let mut defs = rap::builtin_defs(self.cfg.compaction, self.cfg.window);
         defs.extend(tools.defs.iter().cloned());
@@ -421,6 +432,8 @@ impl Engine {
         let mut recut = false;
         let mut cut_off = 0;
         let mut waits_for_event = false;
+        // set when the repeat guard ends the thread: what its reader is told
+        let mut ended: Option<String> = None;
         let mut restore = self.parking.as_ref().and_then(|p| p.has(thread));
         // a thread born from an expert, with no node holding it yet: the expert's frozen state goes into whichever
         // node takes the turn; not frozen for this context yet, it is frozen now for the next thread
@@ -505,7 +518,7 @@ impl Engine {
             if calls.is_empty() && turn.finish_reason.as_deref() == Some("length") && cut_off < CUT_OFF_ROUNDS {
                 cut_off += 1;
                 tracing::warn!("{thread}: the reply hit the output limit ({} tokens) with no whole tool call; asking it to go on in smaller calls", self.cfg.max_output_tokens);
-                let note = json!({"role": "user", "content": format!("[FreeFitty] Your reply reached the output limit ({} tokens) and was cut off; a tool call in it was lost. Go on from where you were, keeping each tool call well under the limit: write a long file in parts (write_file the first part, then add the rest with further calls).", self.cfg.max_output_tokens)});
+                let note = json!({"role": "user", "content": format!("{NOTE} Your reply reached the output limit ({} tokens) and was cut off; a tool call in it was lost. Go on from where you were, keeping each tool call well under the limit: write a long file in parts (write_file the first part, then add the rest with further calls).", self.cfg.max_output_tokens)});
                 new_messages.push(note.clone());
                 let mut msgs = body["messages"].as_array().cloned().unwrap_or_default();
                 msgs.push(assistant);
@@ -519,11 +532,13 @@ impl Engine {
             if repeated >= REPEAT_WARN {
                 tracing::warn!("{thread}: the same call {} times in a row; look for a harness bug (what the model is shown, when its turns run)", repeated + 1);
             }
-            if repeated >= REPEAT_GOLDFISH && meta.goldfish_of.is_some() {
-                tracing::error!("{thread}: the same call {} times in a row; the goldfish is ended", repeated + 1);
-                for c in &calls { new_messages.push(json!({"role": "tool", "tool_call_id": c.shown_id(), "content": "Not run: the goldfish was ended for repeating this call."})); }
-                if let Some(e) = self.goldfish_failed(thread, &format!("it made the same call {} times in a row without an answer", repeated + 1)) { events.push(e); }
-                meta.closed = Some("repeated itself".into());
+            if repeat_over(repeated + 1, self.cfg.repeat_end, meta.goldfish_of.is_some(), &assistant) {
+                let (count, call) = (repeated + 1, calls_line(&assistant));
+                tracing::error!("{}", repeat_end_line(thread, &call, count));
+                for c in &calls { new_messages.push(json!({"role": "tool", "tool_call_id": c.shown_id(), "content": "Not run: the thread was ended for repeating this call."})); }
+                if let Some(e) = self.goldfish_failed(thread, &format!("it made the same call {count} times in a row without an answer")) { events.push(e); }
+                ended = Some(format!("Error: this thread made the same call {count} times in a row ({call}). The thread is closed; start a new one."));
+                meta.closed = Some(format!("repeated itself: the same call {count} times in a row"));
                 break;
             }
             for call in &calls {
@@ -655,7 +670,10 @@ impl Engine {
         let mut replies = Vec::new();
         let text = reply_text.trim().to_owned();
         if !text.is_empty() {
-            replies.push((text, reply_to, "text".to_owned(), meta.metadata.clone()));
+            replies.push((text, reply_to.clone(), "text".to_owned(), meta.metadata.clone()));
+        }
+        if let Some(why) = ended {
+            replies.push((why, reply_to, "error".to_owned(), meta.metadata.clone()));
         }
         // parking: at once for a long sleep or a wait on events alone; after park_after_s for a tool call out or
         // a finished turn; never for a sleep that ends sooner (the node still has the state then)
@@ -1146,8 +1164,9 @@ pub fn turn_seed(thread: &str, index: u64) -> u64 {
 }
 
 /// How many assistant turns in a row, newest first, made exactly the calls `this` makes (names and arguments,
-/// in any order). Tool results and other messages between them do not break the run; a turn with other calls,
-/// or with none, does.
+/// in any order). Tool results, their images and FreeFitty's own notes between them do not break the run; a turn
+/// with other calls, or with none, does, and so does anything new the thread was told (a person's message, an
+/// event): the turn after it answers that, whatever it calls.
 fn repeats<'a>(earlier: impl DoubleEndedIterator<Item = &'a Value>, this: &Value) -> usize {
     fn sig(m: &Value) -> Option<Vec<(String, String)>> {
         let mut s: Vec<(String, String)> = m.get("tool_calls")?.as_array()?.iter().map(|c| {
@@ -1161,11 +1180,84 @@ fn repeats<'a>(earlier: impl DoubleEndedIterator<Item = &'a Value>, this: &Value
     }
     let Some(mine) = sig(this) else { return 0 };
     let mut n = 0;
-    for m in earlier.rev().filter(|m| m["role"] == "assistant") {
-        if sig(m).as_ref() != Some(&mine) { break; }
-        n += 1;
+    for m in earlier.rev() {
+        if m["role"] == "assistant" {
+            if sig(m).as_ref() != Some(&mine) { break; }
+            n += 1;
+        } else if told(m) && !m["content"].as_str().is_some_and(|c| c.starts_with(NOTE)) {
+            break;
+        }
     }
     n
+}
+
+/// Whether a message is words the thread was told: a person's message, an event, a note of FreeFitty's (a tool
+/// result's images are a user message too, with a list for content, and are not).
+fn told(m: &Value) -> bool {
+    m["role"] == "user" && m["content"].is_string()
+}
+
+/// An assistant turn's calls in one line, for the journal and the repeat guard: the first call's name and arguments
+/// (300 characters at most), and how many more the turn made.
+fn calls_line(m: &Value) -> String {
+    let calls = m["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let Some(f) = calls.first().map(|c| &c["function"]) else { return "no call".to_owned() };
+    let args = f["arguments"].as_str().map(str::to_owned).unwrap_or_else(|| f["arguments"].to_string());
+    let mut line = format!("{} {}", f["name"].as_str().unwrap_or("?"), args.replace('\n', " "));
+    if line.chars().count() > 300 { line = format!("{}...", line.chars().take(300).collect::<String>()); }
+    if calls.len() > 1 { line.push_str(&format!(" (and {} more in the same turn)", calls.len() - 1)); }
+    line
+}
+
+/// Whether a turn does nothing but wait (sleep, sleep_until, sleep_until_event_or_input). A thread that waits again
+/// and again holds no node and is not stuck; the repeat guard leaves it alone, but for a goldfish, which was born to
+/// answer once.
+fn only_waits(m: &Value) -> bool {
+    m["tool_calls"].as_array().is_some_and(|c| !c.is_empty() && c.iter().all(|c| {
+        [rap::SLEEP, rap::SLEEP_UNTIL, rap::SLEEP_UNTIL_EVENT].contains(&c["function"]["name"].as_str().unwrap_or(""))
+    }))
+}
+
+/// The repeat guard's line for the request about to be built, with the call it names, when it is due: the latest
+/// assistant turn is the `nudge`th in a row to make the same calls, every result of it is in, and the thread has
+/// been told nothing since (a person's message or an event is what the next turn answers; a line already there is
+/// not said twice). It says the results were the same only when they were. `msgs` is the thread's whole stored
+/// history and the new messages of this slice.
+fn repeat_note(msgs: &[&Value], nudge: usize, end: usize, goldfish: bool) -> Option<(Value, String)> {
+    if nudge == 0 { return None; }
+    let turns: Vec<usize> = (0..msgs.len()).filter(|&i| msgs[i]["role"] == "assistant").collect();
+    let &i = turns.last()?;
+    let (last, after) = (msgs[i], &msgs[i + 1..]);
+    let calls = last["tool_calls"].as_array().filter(|c| !c.is_empty())?;
+    if only_waits(last) && !goldfish { return None; }
+    if after.iter().any(|m| told(m)) || after.iter().filter(|m| m["role"] == "tool").count() < calls.len() { return None; }
+    if repeats(msgs[..i].iter().copied(), last) + 1 != nudge { return None; }
+    // the results of each turn of the run: the tool messages between it and the next turn
+    let results = |k: usize| -> Vec<&Value> {
+        let (from, to) = (turns[k] + 1, turns.get(k + 1).copied().unwrap_or(msgs.len()));
+        let mut r: Vec<&Value> = msgs[from..to].iter().filter(|m| m["role"] == "tool").map(|m| &m["content"]).collect();
+        r.sort_by_key(|c| c.to_string());
+        r
+    };
+    let newest = results(turns.len() - 1);
+    let same = (turns.len() - nudge..turns.len() - 1).all(|k| results(k) == newest);
+    let call = calls_line(last);
+    let mut text = format!("{NOTE} You have made this same call {nudge} times in a row: {call}. ");
+    text.push_str(if same { "It was already made and returned the same result each time; that result is above, and calling again will not change it. Use the result, or do something else." }
+                  else { "It was already made and its results are above. Use them, or do something else." });
+    if end > 0 { text.push_str(&format!(" A thread that makes the same call {end} times in a row is ended.")); }
+    Some((json!({"role": "user", "content": text}), call))
+}
+
+/// Whether the repeat guard ends the thread on this reply: it is the `end`th turn in a row (`count`) to make the
+/// same calls, and not a turn that only waits (a goldfish's counts all the same).
+fn repeat_over(count: usize, end: usize, goldfish: bool, reply: &Value) -> bool {
+    end > 0 && count >= end && (goldfish || !only_waits(reply))
+}
+
+/// The journal line for a thread the repeat guard ends: the thread, the count and the call.
+fn repeat_end_line(thread: &str, call: &str, count: usize) -> String {
+    format!("{thread}: ended by the repeat guard: the same call {count} times in a row: {call}")
 }
 
 fn normalize(m: &Value) -> (Value, Vec<Call>) {
@@ -1332,5 +1424,131 @@ mod tests {
         assert_eq!(calls.len(), 1, "p1 is in the kept tail; only y-0 is bridged: {calls:?}");
         assert_eq!(calls[0]["id"], "y-0");
         assert!(v[1]["content"].as_str().unwrap().contains("Focus: f"));
+    }
+
+    /// A turn of the recorded librarian loop's shape (pod thread 9f777a2827bd7c39, 2026-11-17, the request rebuilt
+    /// in /data/pod/plans/50fdeae15b/turn15-request-plain.json): empty content and two `run` calls, ids call_tNN_K.
+    fn lib_turn(t: usize, a: &str, b: &str) -> Value {
+        let call = |k: usize, cmd: &str| json!({"function": {"arguments": json!({"command": cmd}).to_string(), "name": "run"}, "id": format!("call_t{t:02}_{k}"), "type": "function"});
+        json!({"content": "", "role": "assistant", "tool_calls": [call(1, a), call(2, b)]})
+    }
+
+    fn lib_result(t: usize, k: usize, stdout: &str) -> Value {
+        json!({"content": format!("exit 0 after 0 s\n--- stdout ---\n{stdout}\n"), "role": "tool", "tool_call_id": format!("call_t{t:02}_{k}")})
+    }
+
+    const PARTICLES: &str = "/data/ark-inbox/src/github.com__godotengine__godot-docs/tutorials/3d/particles/";
+    const FOUND: &str = "attractors.rst\ncollision.rst\ncomplex_shapes.rst\ncreating_a_3d_particle_system.rst\nprocess_material_properties.rst\nsubemitters.rst\ntrails.rst\nturbulence.rst";
+
+    /// The thread up to turn 14, the last turn before the loop: a question, a turn of two other calls, and turn 14.
+    fn lib_history() -> Vec<Value> {
+        vec![
+            json!({"role": "user", "content": "What does the ark hold on 3D particles for the Compatibility renderer?"}),
+            lib_turn(13, &format!("ls {}", PARTICLES.replace("3d/particles/", "shaders/")), &format!("ls {} | grep -i -E \"lod|occl|visib|decal|gridmap|multi\"", PARTICLES.replace("particles/", ""))),
+            lib_result(13, 1, "compute_shaders.rst\nindex.rst\nshader_reference"),
+            lib_result(13, 2, "mesh_lod.rst\nocclusion_culling.rst"),
+            lib_turn(14, &format!("ls {PARTICLES} | head -20"), &format!("ls {PARTICLES} | wc -l; ls {PARTICLES} | grep -i -E \"turb|attract|collis|subemit|trail|process|complex|creat\"")),
+            lib_result(14, 2, &format!("11\n{FOUND}")),
+            lib_result(14, 1, &format!("{FOUND}\nimg\nindex.rst\nproperties.rst")),
+        ]
+    }
+
+    /// The call turn 15 made twice in one reply, and every turn after it to 307.
+    fn lib_loop_call() -> String {
+        let grep = format!("ls {PARTICLES} | grep -i -E \"turb|attract|collis|subemit|trail|process|complex|creat\"");
+        format!("{grep}; echo ---; ls {PARTICLES} | wc -l; echo ---; {grep}")
+    }
+
+    #[test]
+    fn the_recorded_librarian_loop_is_told_at_5_and_ended_at_20() {
+        let (nudge, end) = (crate::config::Config::fresh().repeat_nudge, crate::config::Config::fresh().repeat_end);
+        assert_eq!((nudge, end), (5, 20));
+        let thread = "9f777a2827bd7c39";
+        let (cmd, out) = (lib_loop_call(), format!("{FOUND}\n---\n11\n---\n{FOUND}"));
+        let mut msgs = lib_history();
+        let (mut told_before, mut ended) = (Vec::new(), None);
+        // on the pod the loop ran from turn 15 to turn 307, when it was stopped by hand
+        for t in 15..=307usize {
+            // the request of turn t is built: the guard's line goes behind the results when it is due
+            if let Some((note, call)) = repeat_note(&msgs.iter().collect::<Vec<_>>(), nudge, end, false) {
+                assert!(call.starts_with("run {\"command\":\"ls /data/ark-inbox/"), "{call}");
+                told_before.push(t);
+                msgs.push(note);
+            }
+            // the model's reply is the recorded one whatever it was shown: the same call twice
+            let reply = lib_turn(t, &cmd, &cmd);
+            let count = repeats(msgs.iter(), &reply) + 1;
+            assert_eq!(count, t - 14, "turn {t} is identical turn {}", t - 14);
+            if repeat_over(count, end, false, &reply) {
+                ended = Some((t, repeat_end_line(thread, &calls_line(&reply), count)));
+                break;
+            }
+            msgs.extend([reply, lib_result(t, 1, &out), lib_result(t, 2, &out)]);
+        }
+        // turns 15 to 19 are five identical turns: the request of turn 20 carries the line, and no other does
+        assert_eq!(told_before, vec![20], "one line, in the request after the fifth identical turn");
+        let notes: Vec<&str> = msgs.iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).filter(|c| c.starts_with(NOTE)).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("[FreeFitty] You have made this same call 5 times in a row: run {\"command\":\"ls /data/ark-inbox/"), "{}", notes[0]);
+        assert!(notes[0].contains("(and 1 more in the same turn)"), "{}", notes[0]);
+        assert!(notes[0].contains("It was already made and returned the same result each time"), "{}", notes[0]);
+        assert!(notes[0].ends_with("A thread that makes the same call 20 times in a row is ended."), "{}", notes[0]);
+        assert!(!notes[0].contains('\n'), "one line");
+        // turn 34 is the twentieth: the thread ends there, 273 turns before the pod's did
+        let (t, line) = ended.expect("the guard ends the loop");
+        assert_eq!(t, 34);
+        assert!(line.starts_with("9f777a2827bd7c39: ended by the repeat guard: the same call 20 times in a row: run {\"command\":\"ls /data/ark-inbox/"), "{line}");
+        println!("journal: {line}");
+    }
+
+    #[test]
+    fn the_repeat_guard_leaves_new_input_waits_and_changing_results_their_due() {
+        let cmd = lib_loop_call();
+        let run = |n: usize, out: &dyn Fn(usize) -> String| -> Vec<Value> {
+            let mut m = lib_history();
+            for t in 15..15 + n { m.extend([lib_turn(t, &cmd, &cmd), lib_result(t, 1, &out(t)), lib_result(t, 2, &out(t))]); }
+            m
+        };
+        let note = |m: &[Value], goldfish: bool| repeat_note(&m.iter().collect::<Vec<_>>(), 5, 20, goldfish).map(|(n, _)| n["content"].as_str().unwrap().to_owned());
+        let same = |_: usize| "11".to_owned();
+        // not before the fifth, not after it, and not while a result of the fifth is still out
+        assert!(note(&run(4, &same), false).is_none() && note(&run(6, &same), false).is_none());
+        let mut m = run(5, &same);
+        assert!(note(&m, false).is_some());
+        m.pop();
+        assert!(note(&m, false).is_none(), "a result is still out");
+        // results that changed are not called the same
+        let n = note(&run(5, &|t| format!("{t}")), false).unwrap();
+        assert!(n.contains("its results are above") && !n.contains("same result"), "{n}");
+        // a person's message or an event after the fifth: the next turn answers that, no line; and the count starts again
+        for said in ["and the trails page?", "[event for tool call call_t03_1] a file changed"] {
+            let mut m = run(5, &same);
+            m.push(json!({"role": "user", "content": said}));
+            assert!(note(&m, false).is_none(), "{said}");
+            assert_eq!(repeats(m.iter(), &lib_turn(20, &cmd, &cmd)), 0, "{said}");
+        }
+        // a result's images and FreeFitty's own notes are not new input
+        let mut m = run(19, &same);
+        m.push(window::image_message("[image(s) from tool call call_t33_1]", &["data:image/png;base64,AAAA".to_owned()]));
+        m.push(json!({"role": "user", "content": format!("{NOTE} Your reply reached the output limit")}));
+        assert_eq!(repeats(m.iter(), &lib_turn(34, &cmd, &cmd)), 19);
+        // the same calls in another order, with other ids, are the same turn; other arguments are not
+        assert_eq!(repeats(m.iter(), &lib_turn(34, &cmd, "ls /")), 0);
+        // a thread that only waits is not stuck: no line and no end, but for a goldfish
+        let sleep = |t: usize| json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("s{t}"), "type": "function", "function": {"name": "sleep", "arguments": "{\"seconds\": 600}"}}]});
+        let mut w = vec![json!({"role": "user", "content": "wait for the build"})];
+        for t in 0..30 { w.extend([sleep(t), json!({"role": "tool", "tool_call_id": format!("s{t}"), "content": "Slept for 600 seconds"})]); }
+        assert_eq!(repeats(w.iter(), &sleep(30)), 30);
+        assert!(!repeat_over(31, 20, false, &sleep(30)) && repeat_over(31, 20, true, &sleep(30)));
+        assert!(note(&w[..11], false).is_none() && note(&w[..11], true).is_some());
+        // the counts: off at 0, and the end is at the count, not one past it
+        let reply = lib_turn(34, &cmd, &cmd);
+        assert!(!repeat_over(19, 20, false, &reply) && repeat_over(20, 20, false, &reply) && !repeat_over(500, 0, false, &reply));
+        assert!(repeat_note(&run(5, &same).iter().collect::<Vec<_>>(), 0, 20, false).is_none());
+        let unbounded = repeat_note(&run(5, &same).iter().collect::<Vec<_>>(), 5, 0, false).unwrap().0;
+        assert!(unbounded["content"].as_str().unwrap().ends_with("do something else."), "no end is promised when repeat_end is 0");
+        // a long call is cut in the line
+        let long = calls_line(&lib_turn(1, &"x".repeat(900), "y"));
+        assert!(long.chars().count() < 350 && long.ends_with("... (and 1 more in the same turn)"), "{long}");
     }
 }

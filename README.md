@@ -135,7 +135,7 @@ below explain each one; this is the list, with defaults.
 | `data_dir` | `data` | store, parked and frozen states, backups, instructions |
 | `model` | `qwen3.8-flash-next` | the model a thread runs on unless its expert names another, and every node's unless `node_meta` says |
 | `nodes` | none | node URLs |
-| `node_meta."<url>"` | none | per node: `model`, `context_length`, `slots`, `bearer_token`, `grant` (false: not under `grant_cmd`), `down_wait_s`, `shared_messages`, `keep_step`, `window_url`/`window_up`/`window_park`/`window_retry_s` (an on-demand window engine) |
+| `node_meta."<url>"` | none | per node: `model`, `context_length`, `slots`, `bearer_token`, `grant` (false: not under `grant_cmd`), `down_wait_s`, `shared_messages`, `keep_step`, `reasoning_effort` (sent with every chat request to the node; unset: `"low"` on a node serving `dsv41`, nothing on any other; `""`: nothing), `window_url`/`window_up`/`window_park`/`window_retry_s` (an on-demand window engine) |
 | `node_slots` | 2 | slots assumed while a node's `/health` does not say |
 | `spill_tokens` | 16384 | a thread under this may leave a full node and read its prompt again |
 | `move_threads` | on | a thread over it leaves a full node with its cache |
@@ -143,6 +143,8 @@ below explain each one; this is the list, with defaults.
 | `live_threads` | none | thread ids (exact, or a prefix ending in `*`) that hold a slot while a person talks to them; none: off |
 | `live_idle_s` | 600 | how long after a person's last message a live thread keeps its slot |
 | `live_max` | 2 | the most slots held for live threads at once; a live thread past it goes first as a priority thread |
+| `repeat_nudge` | 5 | the repeat guard: after this many turns in a row making the same calls, the next request says so in one line; 0: never |
+| `repeat_end` | 20 | the repeat guard: at this many turns in a row making the same calls the thread is ended; 0: never |
 | `node_down_wait_s` | 120 | how long a turn waits while no node serving its model is up |
 | `grant_cmd`, `grant_check_s` | none, 5 | the command that says a node is held, and how often it runs |
 | `tool_servers`, `toolset_refresh_s` | none, 300 | RAP servers and how often their manifests are read |
@@ -207,9 +209,26 @@ off at the output limit with no whole tool call in it gets a note and the slice 
 The model takes a turn only once it can see every result of the calls it made last: tool results alone never start a
 turn while a call of the latest turn is still out; they are stored and wait (a person's message, a wake-up or a
 refocus still wakes the thread, and sleeps are not waited for). Otherwise the model acts without its newest results,
-concludes its calls did nothing and repeats them. Repeats are watched as a harness bug, not steered away: the
-journal warns from the fourth identical call (same name and arguments) in a row, and a goldfish at its twenty-first
-is ended, its elephant getting the error.
+concludes its calls did nothing and repeats them. Repeats are watched as a harness bug: the journal warns from the
+fourth turn in a row that makes the same calls (same names and arguments). The repeat guard then acts on every
+thread, goldfish or not. After `repeat_nudge` (5) such turns the next request carries one line from FreeFitty, once,
+behind the results: the call was already made, its result is above (and was the same each time, when it was), and
+a thread that goes on is ended. At `repeat_end` (20) the thread is closed as `repeated itself: the same call 20
+times in a row`: the twentieth turn's calls are not run, the thread's reader gets an error reply naming the call, a
+goldfish's elephant gets the error as its result, and the journal line names the thread, the count and the call. A
+person's message or an event starts the count again, and turns that only sleep are not counted, except a
+goldfish's. Either count set to 0 turns that step off.
+
+Every chat request to a node carries the node's `node_meta` `reasoning_effort`. A node serving `dsv41` (DeepSeek
+V4.1 on StrixFold) gets `"low"` without being told: FreeFitty sends no sampling settings, and with thinking off
+that model decodes greedily into fixed points, one call made again and again; `"low"` moved a recorded loop on.
+Set another value per node, or `""` to send none:
+
+```toml
+[node_meta."http://10.0.0.5:18080"]
+model = "dsv41"
+reasoning_effort = "medium"
+```
 
 **Router.** Each node's `/health` is read every second: `slots`, `busy_slots` and `queued` count every client's
 requests, so a node shared with other work counts as busy; between polls the router adds what it started itself;
