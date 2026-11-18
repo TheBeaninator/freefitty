@@ -20,6 +20,16 @@ const MAX_SLICES: usize = 64;
 /// One thread's due events, in order.
 type Batch = (String, Vec<(u64, Event)>);
 
+/// What `Queue::push` did with an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pushed {
+    Queued(u64),
+    /// An event with that id already ran or is waiting.
+    Duplicate,
+    /// Its thread was deleted (DELETE /threads/{id}) and it is not a person's message: dropped.
+    Deleted,
+}
+
 pub struct Queue {
     store: Arc<Store>,
     engine: Arc<Engine>,
@@ -54,23 +64,26 @@ impl Queue {
         }))
     }
 
-    /// Queue an event; its seq, or None when an event with that id already ran (a tool server posting a
-    /// result twice).
-    pub fn push(&self, mut ev: Event) -> Result<Option<u64>> {
+    /// Queue an event: its seq, `Duplicate` when an event with that id already ran or waits (a tool server posting
+    /// a result twice), `Deleted` when its thread was deleted and it is not a person's message.
+    pub fn push(&self, mut ev: Event) -> Result<Pushed> {
         if self.store.is_processed(&ev.id)? {
-            return Ok(None);
+            return Ok(Pushed::Duplicate);
         }
         // the same result posted twice before a slice picked it: the second copy must not queue either
         if self.events.lock().unwrap().values().any(|e| e.id == ev.id) {
-            return Ok(None);
+            return Ok(Pushed::Duplicate);
         }
         if ev.created_ms == 0 { ev.created_ms = now_ms(); }   // the mirror's copy ages from now too
-        let seq = self.store.push(ev.clone())?;
+        let Some(seq) = self.store.push(ev.clone())? else {
+            tracing::info!("{}: deleted; event {} dropped", ev.thread, ev.id);
+            return Ok(Pushed::Deleted);
+        };
         // a person talking to a live-matching thread (live_threads): its slot is held from now, before its slice starts
         if matches!(ev.kind, crate::store::EventKind::User { .. } | crate::store::EventKind::Subscription { .. }) { self.engine.touch_live(&ev.thread); }
         self.events.lock().unwrap().insert(seq, ev);
         self.notify.notify_one();
-        Ok(Some(seq))
+        Ok(Pushed::Queued(seq))
     }
 
     pub fn requeue(&self, items: Vec<(u64, Event)>) {

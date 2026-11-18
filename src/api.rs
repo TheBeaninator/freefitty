@@ -554,8 +554,10 @@ fn deliver(app: &App, token: &str, body: &[u8]) -> Response {
     let v: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(_) => return err(StatusCode::BAD_REQUEST, "body must be JSON") };
     match rap::callback_event(&v) {
         Ok(Some(ev)) => match app.queue.push(ev) {
-            Ok(Some(_)) => Json(json!({"ok": true})).into_response(),
-            Ok(None) => Json(json!({"ok": true, "duplicate": true})).into_response(),
+            Ok(crate::queue::Pushed::Queued(_)) => Json(json!({"ok": true})).into_response(),
+            Ok(crate::queue::Pushed::Duplicate) => Json(json!({"ok": true, "duplicate": true})).into_response(),
+            // a run the thread started before it was deleted: the result has nowhere to go and must not start a turn
+            Ok(crate::queue::Pushed::Deleted) => Json(json!({"ok": true, "ignored": true, "deleted": true})).into_response(),
             Err(e) => {
                 tracing::error!("callback: {e:#}");
                 err(StatusCode::INTERNAL_SERVER_ERROR, "could not store the result")

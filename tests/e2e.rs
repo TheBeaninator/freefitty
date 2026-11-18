@@ -443,6 +443,36 @@ async fn callbacks_need_their_token_and_a_thread() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_comes_back_after_its_thread_was_deleted_starts_nothing() {
+    // FF-CLOSE-409 1569b7d055: pod-ff deletes a thread whose tool run is still out; the run's result came back and
+    // made the thread again, and the model answered it with no round and no owner
+    let h = harness().await;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    let t = "late-1";
+    api.say("echo slow", Some(t)).await;
+    let out = api.output(t, 10).await.expect("the tool call");
+    assert!(out["text"].as_str().unwrap().contains("[Tool Call: echo"), "{out}");
+    let calls = h.model.calls.load(Ordering::Relaxed);
+    // nothing runs now (the thread waits on the slow echo): a plain DELETE goes through
+    let s = api.c.delete(format!("{}/threads/{t}", api.base)).bearer_auth(&api.token).send().await.unwrap().status();
+    assert_eq!(s.as_u16(), 200);
+    // the tool server posts the result 6 s after the call
+    tokio::time::sleep(Duration::from_millis(7500)).await;
+    let s = api.c.get(format!("{}/threads/{t}", api.base)).bearer_auth(&api.token).send().await.unwrap().status();
+    assert_eq!(s.as_u16(), 404, "the late result did not make the thread again");
+    assert_eq!(h.model.calls.load(Ordering::Relaxed), calls, "and no turn ran on it");
+    // the callback says why it was not queued
+    let body = json!({"type": "tool_result", "group_id": t, "id": "x2", "text": "later still"});
+    let v: Value = api.c.post(format!("{}/rap/callback/{}", api.base, r.app.cfg.callback_token)).json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!((&v["ignored"], &v["deleted"]), (&json!(true), &json!(true)), "{v}");
+    // a person's message to the same id is a new thread, and works
+    api.say("hello again", Some(t)).await;
+    assert_eq!(api.output(t, 10).await.unwrap()["text"], "hi: hello again");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn refocus_folds_history_and_keeps_pending_calls() {
     let mut h = harness().await;
     h.cfg.compaction = true;

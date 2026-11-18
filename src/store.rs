@@ -28,6 +28,9 @@ const INVOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("invocati
 const TOOLSETS: TableDefinition<&str, &[u8]> = TableDefinition::new("toolsets");
 const EXPERTS: TableDefinition<&str, &[u8]> = TableDefinition::new("experts");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// Deleted threads (id -> when, ms): a tool result or a wake-up that arrives after DELETE /threads/{id} must not
+/// make the thread again and run a turn on it (FF-CLOSE-409 1569b7d055). A person's message may.
+const DELETED: TableDefinition<&str, u64> = TableDefinition::new("deleted");
 
 /// The layout of the tables above. Stored under meta "schema": a store written by a newer layout is refused, an older
 /// one is migrated step by step in `Store::open` (none needed yet: 1 is the layout every store so far has had).
@@ -286,6 +289,7 @@ impl Store {
             w.open_table(INVOCATIONS)?;
             w.open_table(TOOLSETS)?;
             w.open_table(EXPERTS)?;
+            w.open_table(DELETED)?;
             let mut meta = w.open_table(META)?;
             let schema = meta.get("schema")?.map(|v| v.value());
             match schema {
@@ -395,6 +399,9 @@ impl Store {
             let mut inv = w.open_table(INVOCATIONS)?;
             let calls: Vec<String> = inv.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Invocation>(v.value()).map(|i| i.thread == thread).unwrap_or(false)).map(|(k, _)| k.value().to_owned()).collect();
             for c in calls { inv.remove(c.as_str())?; }
+            // and a result still on its way (a run the thread started before it was deleted) is dropped, not
+            // turned into a fresh thread that answers it
+            w.open_table(DELETED)?.insert(thread, now_ms())?;
         }
         w.commit()?;
         Ok(())
@@ -402,8 +409,9 @@ impl Store {
 
     // ---- the queue -------------------------------------------------------------------------------
 
-    /// Queue an event; its seq. A `metadata` on a first user message becomes the thread's.
-    pub fn push(&self, mut ev: Event) -> Result<u64> {
+    /// Queue an event; its seq. A `metadata` on a first user message becomes the thread's. None, and nothing
+    /// stored, when the thread was deleted and the event is not a person's message (a late tool result, a wake-up).
+    pub fn push(&self, mut ev: Event) -> Result<Option<u64>> {
         let w = self.db.begin_write()?;
         let seq;
         {
@@ -412,6 +420,15 @@ impl Store {
             if ev.created_ms == 0 { ev.created_ms = now_ms(); }
             let mut threads = w.open_table(THREADS)?;
             if threads.get(ev.thread.as_str())?.is_none() {
+                let mut deleted = w.open_table(DELETED)?;
+                if deleted.get(ev.thread.as_str())?.is_some() {
+                    if !matches!(ev.kind, EventKind::User { .. }) {
+                        drop((deleted, threads, meta));
+                        w.abort()?;
+                        return Ok(None);
+                    }
+                    deleted.remove(ev.thread.as_str())?;
+                }
                 let md = match &ev.kind { EventKind::User { metadata, .. } => metadata.clone(), _ => Value::Null };
                 let t = ThreadMeta { created_ms: now_ms(), updated_ms: now_ms(), metadata: md, ..Default::default() };
                 threads.insert(ev.thread.as_str(), enc(&t).as_slice())?;
@@ -420,7 +437,7 @@ impl Store {
             events.insert(seq, enc(&ev).as_slice())?;
         }
         w.commit()?;
-        Ok(seq)
+        Ok(Some(seq))
     }
 
     /// Give a thread that has no messages yet a history (a migration from another host). Its meta counts
@@ -867,5 +884,32 @@ mod tests {
         }
         let e = Store::open(d.path(), false).err().expect("refused");
         assert!(e.to_string().contains("newer freefitty"), "{e}");
+    }
+    #[test]
+    fn a_deleted_thread_is_not_made_again_by_a_late_result() {
+        // FF-CLOSE-409 1569b7d055: a run a thread started before DELETE posts its result afterwards
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path(), false).unwrap();
+        let ev = |id: &str, kind: EventKind| Event { id: id.into(), thread: "t1".into(), due_ms: 0, created_ms: 0, attempts: 0, kind };
+        let result = |id: &str| ev(id, EventKind::ToolResult { call: "c1".into(), provider_call_id: None, text: "late".into(), images: vec![] });
+        let user = |id: &str| ev(id, EventKind::User { text: "hi".into(), metadata: Value::Null });
+        // a thread that never existed is still made by a result: a result nobody awaits is said to the model
+        assert!(s.push(result("r0")).unwrap().is_some());
+        s.delete_thread("t1").unwrap();
+        assert!(s.thread("t1").unwrap().is_none());
+        assert_eq!(s.push(result("r1")).unwrap(), None, "a result for a deleted thread is dropped");
+        assert!(s.thread("t1").unwrap().is_none(), "and the thread stays deleted");
+        assert!(s.events().unwrap().is_empty(), "nothing is queued");
+        let sub = ev("s1", EventKind::Subscription { call: "c1".into(), text: "tick".into(), r#final: false });
+        assert_eq!(s.push(sub).unwrap(), None, "nor a subscription event");
+        // a person's message to that id makes it again, and then results reach it as before
+        assert!(s.push(user("u1")).unwrap().is_some());
+        assert!(s.thread("t1").unwrap().is_some());
+        assert!(s.push(result("r2")).unwrap().is_some());
+        // the tombstone survives a restart
+        s.delete_thread("t1").unwrap();
+        drop(s);
+        let s = Store::open(d.path(), false).unwrap();
+        assert_eq!(s.push(result("r3")).unwrap(), None);
     }
 }

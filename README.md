@@ -314,6 +314,10 @@ GET  /metrics             Prometheus text: slices by outcome, slice/turn/slot-wa
 POST /admin/backup        a consistent snapshot of the store into <data_dir>/backups                    operator token
 ```
 
+A deleted thread stays deleted: a tool result, subscription event or wake-up that arrives for it afterwards is
+dropped (the callback answers `{"ok": true, "ignored": true, "deleted": true}`), so a run the thread started before the
+delete cannot make it again. A message from `/say` to the same id starts a new thread.
+
 A reply carries `metadata.thread`, `metadata.reply_to` (the id `/say` returned for the message it answers),
 `metadata.kind` (`text` or `error`) and the thread's own metadata. A message is at most 256 KiB, a body 1 MiB
 (`max_body_bytes`), `metadata` a JSON object under 4 KiB, a thread id 1-128 of `[A-Za-z0-9._-]`; `/output?wait` waits
