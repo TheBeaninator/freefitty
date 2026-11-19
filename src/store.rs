@@ -353,9 +353,14 @@ impl Store {
 
     /// Deleted (DELETE /threads/{id}) and not made again since.
     pub fn is_deleted(&self, id: &str) -> Result<bool> {
+        Ok(matches!(self.thread_or_deleted(id)?, Err(true)))
+    }
+
+    /// The thread's meta, or Err(deleted) when it has none, read in one transaction.
+    pub fn thread_or_deleted(&self, id: &str) -> Result<std::result::Result<ThreadMeta, bool>> {
         let r = self.db.begin_read()?;
-        if r.open_table(THREADS)?.get(id)?.is_some() { return Ok(false); }
-        Ok(r.open_table(DELETED)?.get(id)?.is_some())
+        if let Some(v) = r.open_table(THREADS)?.get(id)? { return Ok(Ok(dec(v.value())?)); }
+        Ok(Err(r.open_table(DELETED)?.get(id)?.is_some()))
     }
 
     pub fn thread(&self, id: &str) -> Result<Option<ThreadMeta>> {
@@ -410,7 +415,8 @@ impl Store {
             for c in calls { inv.remove(c.as_str())?; }
             // and a result still on its way (a run the thread started before it was deleted) is dropped, not
             // turned into a fresh thread that answers it
-            // tombstones older than a week go: no result comes back that late, and the table stays small
+            // tombstones quiet for a week go (Store::push renews one each time it turns an event away), so the
+            // table stays small and a subscription that still fires keeps its thread deleted
             let mut del = w.open_table(DELETED)?;
             let cut = now_ms().saturating_sub(TOMBSTONE_KEEP_MS);
             let old: Vec<String> = del.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| v.value() < cut).map(|(k, _)| k.value().to_owned()).collect();
@@ -437,8 +443,10 @@ impl Store {
                 let mut deleted = w.open_table(DELETED)?;
                 if deleted.get(ev.thread.as_str())?.is_some() {
                     if !matches!(ev.kind, EventKind::User { .. }) {
+                        // still being answered: the tombstone is kept a week from the last event it turned away
+                        deleted.insert(ev.thread.as_str(), now_ms())?;
                         drop((deleted, threads, meta));
-                        w.abort()?;
+                        w.commit()?;
                         return Ok(None);
                     }
                     deleted.remove(ev.thread.as_str())?;
@@ -979,15 +987,20 @@ mod tests {
         // /say with tools or an expert makes the id again through new_thread_with
         s.new_thread_with("t1", None, Some(vec!["echo".into()]), &user("t1")).unwrap();
         assert!(s.db.begin_read().unwrap().open_table(DELETED).unwrap().get("t1").unwrap().is_none(), "made again: no tombstone");
-        // a tombstone older than TOMBSTONE_KEEP_MS is pruned by the next delete; a fresh one stays
+        // a tombstone quiet for TOMBSTONE_KEEP_MS is pruned by the next delete; a fresh one stays, and so does an
+        // old one that just turned away an event (a subscription still firing)
         let w = s.db.begin_write().unwrap();
         w.open_table(DELETED).unwrap().insert("old", now_ms() - TOMBSTONE_KEEP_MS - 1).unwrap();
+        w.open_table(DELETED).unwrap().insert("firing", now_ms() - TOMBSTONE_KEEP_MS - 1).unwrap();
         w.open_table(DELETED).unwrap().insert("recent", now_ms() - 1000).unwrap();
         w.commit().unwrap();
+        let tick = Event { id: "s1".into(), thread: "firing".into(), due_ms: 0, created_ms: 0, attempts: 0, kind: EventKind::Subscription { call: "c1".into(), text: "tick".into(), r#final: false } };
+        assert_eq!(s.push(tick).unwrap(), None, "turned away");
         s.delete_thread("t1").unwrap();
         let r = s.db.begin_read().unwrap();
         let del = r.open_table(DELETED).unwrap();
-        assert!(del.get("old").unwrap().is_none(), "a week-old tombstone is gone");
+        assert!(del.get("old").unwrap().is_none(), "a week-quiet tombstone is gone");
+        assert!(del.get("firing").unwrap().is_some(), "one still turning events away stays");
         assert!(del.get("recent").unwrap().is_some() && del.get("t1").unwrap().is_some());
     }
 }

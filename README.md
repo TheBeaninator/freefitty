@@ -318,7 +318,7 @@ A deleted thread stays deleted: a tool result, subscription event or wake-up tha
 dropped (the callback answers `{"ok": true, "ignored": true, "deleted": true}`), so a run the thread started before the
 delete cannot make it again. An event that was queued just before the delete, or a slice that was already
 running when it landed, commits nothing: no turn runs and the thread is not made again. A message from `/say` to the
-same id starts a new thread. The record of a deleted id is kept for a week.
+same id starts a new thread. The record of a deleted id is kept until it has turned nothing away for a week.
 
 A reply carries `metadata.thread`, `metadata.reply_to` (the id `/say` returned for the message it answers),
 `metadata.kind` (`text` or `error`) and the thread's own metadata. A message is at most 256 KiB, a body 1 MiB
