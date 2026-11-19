@@ -316,7 +316,9 @@ POST /admin/backup        a consistent snapshot of the store into <data_dir>/bac
 
 A deleted thread stays deleted: a tool result, subscription event or wake-up that arrives for it afterwards is
 dropped (the callback answers `{"ok": true, "ignored": true, "deleted": true}`), so a run the thread started before the
-delete cannot make it again. A message from `/say` to the same id starts a new thread.
+delete cannot make it again. An event that was queued just before the delete, or a slice that was already
+running when it landed, commits nothing: no turn runs and the thread is not made again. A message from `/say` to the
+same id starts a new thread. The record of a deleted id is kept for a week.
 
 A reply carries `metadata.thread`, `metadata.reply_to` (the id `/say` returned for the message it answers),
 `metadata.kind` (`text` or `error`) and the thread's own metadata. A message is at most 256 KiB, a body 1 MiB
@@ -606,7 +608,8 @@ claim, release and `live_max` overflow; saved-state pruning and its epoch) and
   a redrive that keeps the input's id; two threads at once; a restart with a wake-up pending; a slice that panics,
   counted as a failed attempt and dead-lettered; a stop that does not wait for a turn still queued for a slot, which
   runs after the restart uncounted; a running slice cancelled at once, its thread deleted, no goldfish or expert
-  left behind.
+  left behind; a tool result that comes back after its thread was deleted, and one stored in the moment the
+  delete runs, neither starting a turn nor making the thread again.
 - **What the model sees:** a turn's calls answered together, and a late result not starting a turn while the newest
   call is out; a reply cut off mid-call going on in the same slice; a goldfish stuck on one call ended and its
   elephant told; every turn tracing to the instructions it ran under; every reply carrying a seed a replay

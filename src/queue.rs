@@ -44,6 +44,9 @@ pub struct Queue {
     /// Invocations committed: the dispatcher posts them.
     pub kick: Box<dyn Fn() + Send + Sync>,
     stopping: std::sync::atomic::AtomicBool,
+    /// A test seam, empty in the daemon: runs after an event is in the store and before it is in the queue
+    /// here, the window in which a DELETE of its thread can land (FF-DELETE-RACE 1fb8b949c1).
+    pub after_store_push: Mutex<Option<Arc<dyn Fn(&Event) + Send + Sync>>>,
 }
 
 impl Queue {
@@ -61,6 +64,7 @@ impl Queue {
             replies,
             kick,
             stopping: std::sync::atomic::AtomicBool::new(false),
+            after_store_push: Mutex::new(None),
         }))
     }
 
@@ -79,6 +83,8 @@ impl Queue {
             tracing::info!("{}: deleted; event {} dropped", ev.thread, ev.id);
             return Ok(Pushed::Deleted);
         };
+        let seam = self.after_store_push.lock().unwrap().clone();
+        if let Some(f) = seam { f(&ev); }
         // a person talking to a live-matching thread (live_threads): its slot is held from now, before its slice starts
         if matches!(ev.kind, crate::store::EventKind::User { .. } | crate::store::EventKind::Subscription { .. }) { self.engine.touch_live(&ev.thread); }
         self.events.lock().unwrap().insert(seq, ev);

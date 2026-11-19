@@ -472,6 +472,50 @@ async fn a_result_that_comes_back_after_its_thread_was_deleted_starts_nothing() 
     r.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_stored_while_its_thread_is_deleted_starts_nothing() {
+    // FF-DELETE-RACE 1fb8b949c1: a result whose push commits to the store just before DELETE removes the thread
+    // reached the in-memory queue after DELETE had emptied it, and its turn made the thread again
+    let h = harness().await;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    let t = "race-1";
+    api.say("hello", Some(t)).await;
+    assert_eq!(api.output(t, 10).await.unwrap()["text"], "hi: hello");
+    let calls = h.model.calls.load(Ordering::Relaxed);
+    // the seam holds the result between the store and the in-memory queue until the DELETE has answered
+    let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (at_tx, go_rx) = (std::sync::Mutex::new(at_tx), std::sync::Mutex::new(go_rx));
+    *r.app.queue.after_store_push.lock().unwrap() = Some(Arc::new(move |ev: &freefitty::store::Event| {
+        if ev.thread == "race-1" {
+            at_tx.lock().unwrap().send(()).unwrap();
+            // block_in_place: the worker's queued tasks (the DELETE's among them) move to another thread meanwhile
+            tokio::task::block_in_place(|| go_rx.lock().unwrap().recv_timeout(Duration::from_secs(20))).expect("released");
+        }
+    }));
+    let body = json!({"type": "tool_result", "group_id": t, "id": "race-r1", "text": "late"});
+    let (c, url) = (api.c.clone(), format!("{}/rap/callback/{}", api.base, r.app.cfg.callback_token));
+    let post = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().status().as_u16() });
+    tokio::task::spawn_blocking(move || at_rx.recv_timeout(Duration::from_secs(10))).await.unwrap().expect("the result reached the seam");
+    let s = api.c.delete(format!("{}/threads/{t}", api.base)).bearer_auth(&api.token).send().await.unwrap().status();
+    assert_eq!(s.as_u16(), 200);
+    go_tx.send(()).unwrap();
+    assert_eq!(post.await.unwrap(), 200);
+    // the callback returned after the event entered the queue: wait until it has been taken and its slice is over
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = r.app.queue.stats();
+        if st["queued"] == 0 && st["inflight"] == 0 { break; }
+        assert!(std::time::Instant::now() < deadline, "the queue did not drain: {st}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let s = api.c.get(format!("{}/threads/{t}", api.base)).bearer_auth(&api.token).send().await.unwrap().status();
+    assert_eq!(s.as_u16(), 404, "the result did not make the thread again");
+    assert_eq!(h.model.calls.load(Ordering::Relaxed), calls, "and no turn ran on it");
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn refocus_folds_history_and_keeps_pending_calls() {
     let mut h = harness().await;

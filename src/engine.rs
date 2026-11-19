@@ -239,7 +239,19 @@ impl Engine {
     }
 
     async fn run(&self, thread: &str, batch: &[(u64, Event)]) -> anyhow::Result<Outcome> {
-        let mut meta = self.store.thread(thread)?.unwrap_or_default();
+        let mut meta = match self.store.thread(thread)? {
+            Some(m) => m,
+            // FF-DELETE-RACE 1fb8b949c1: an event stored just before DELETE removed its thread reached the queue
+            // after DELETE had emptied it; its thread stays deleted and no turn runs
+            None if self.store.is_deleted(thread)? => {
+                tracing::info!("{thread}: deleted; {} queued event(s) dropped", batch.len());
+                let done: Vec<u64> = batch.iter().map(|(s, _)| *s).collect();
+                let done_ids: Vec<String> = batch.iter().map(|(_, e)| e.id.clone()).collect();
+                self.store.commit(Commit { thread, meta: Default::default(), messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![] })?;
+                return Ok(Outcome::Done);
+            }
+            None => Default::default(),
+        };
         // the view's named events: a cut, a paging batch, a refocus (images fade only at one of them)
         let marks = (meta.window_from, meta.paged_before, meta.compactions.len());
         if let Some(why) = &meta.closed {
@@ -683,7 +695,11 @@ impl Engine {
         let node = meta.node.clone();
         let closed = meta.closed.is_some();
         let covered = meta.node.as_deref().map_or(meta.prompt_tokens.saturating_sub(64), |n| self.cfg.min_cover(n, meta.prompt_tokens));
-        self.store.commit(Commit { thread, meta, messages: new_messages, done, done_ids, replies, events, invocations, new_threads })?;
+        if self.store.commit(Commit { thread, meta, messages: new_messages, done, done_ids, replies, events, invocations, new_threads })?.is_none() {
+            // deleted while the slice ran: its calls, replies and goldfish are not written, so none of them acts
+            tracing::info!("{thread}: deleted while its slice ran; nothing committed");
+            return Ok(Outcome::Done);
+        }
         for c in commissions { self.register(c).await; }
         if closed { self.router.end_live(thread); }
         if let Some(p) = &self.parking {

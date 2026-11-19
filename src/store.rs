@@ -31,6 +31,8 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Deleted threads (id -> when, ms): a tool result or a wake-up that arrives after DELETE /threads/{id} must not
 /// make the thread again and run a turn on it (FF-CLOSE-409 1569b7d055). A person's message may.
 const DELETED: TableDefinition<&str, u64> = TableDefinition::new("deleted");
+/// How long a deleted thread's tombstone is kept.
+const TOMBSTONE_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
 
 /// The layout of the tables above. Stored under meta "schema": a store written by a newer layout is refused, an older
 /// one is migrated step by step in `Store::open` (none needed yet: 1 is the layout every store so far has had).
@@ -349,6 +351,13 @@ impl Store {
 
     // ---- threads ---------------------------------------------------------------------------------
 
+    /// Deleted (DELETE /threads/{id}) and not made again since.
+    pub fn is_deleted(&self, id: &str) -> Result<bool> {
+        let r = self.db.begin_read()?;
+        if r.open_table(THREADS)?.get(id)?.is_some() { return Ok(false); }
+        Ok(r.open_table(DELETED)?.get(id)?.is_some())
+    }
+
     pub fn thread(&self, id: &str) -> Result<Option<ThreadMeta>> {
         let r = self.db.begin_read()?;
         let t = r.open_table(THREADS)?;
@@ -401,7 +410,12 @@ impl Store {
             for c in calls { inv.remove(c.as_str())?; }
             // and a result still on its way (a run the thread started before it was deleted) is dropped, not
             // turned into a fresh thread that answers it
-            w.open_table(DELETED)?.insert(thread, now_ms())?;
+            // tombstones older than a week go: no result comes back that late, and the table stays small
+            let mut del = w.open_table(DELETED)?;
+            let cut = now_ms().saturating_sub(TOMBSTONE_KEEP_MS);
+            let old: Vec<String> = del.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| v.value() < cut).map(|(k, _)| k.value().to_owned()).collect();
+            for k in old { del.remove(k.as_str())?; }
+            del.insert(thread, now_ms())?;
         }
         w.commit()?;
         Ok(())
@@ -488,6 +502,8 @@ impl Store {
                 let md = match &first.kind { EventKind::User { metadata, .. } => metadata.clone(), _ => Value::Null };
                 let t = ThreadMeta { created_ms: now_ms(), updated_ms: now_ms(), metadata: md, expert: expert.map(str::to_owned), tools, ..Default::default() };
                 threads.insert(thread, enc(&t).as_slice())?;
+                // made again on purpose: it is no longer a deleted thread
+                w.open_table(DELETED)?.remove(thread)?;
             }
         }
         w.commit()?;
@@ -654,9 +670,27 @@ impl Store {
 
     /// Apply a finished slice in one transaction: the new messages, the events it consumed (and their ids as
     /// processed), the replies it produced, the events it schedules (wake-ups) and the tool invocations to
-    /// dispatch. Returns the seqs of the new events and replies.
-    pub fn commit(&self, c: Commit<'_>) -> Result<(Vec<u64>, Vec<u64>)> {
+    /// dispatch. Returns the seqs of the new events and replies. None when the thread was deleted while its
+    /// events waited or its slice ran (FF-DELETE-RACE 1fb8b949c1): only the consumed events are removed and
+    /// their ids marked processed; the thread is not made again and nothing else is written.
+    pub fn commit(&self, c: Commit<'_>) -> Result<Option<(Vec<u64>, Vec<u64>)>> {
         let w = self.db.begin_write()?;
+        let gone = {
+            let threads = w.open_table(THREADS)?;
+            let deleted = w.open_table(DELETED)?;
+            threads.get(c.thread)?.is_none() && deleted.get(c.thread)?.is_some()
+        };
+        if gone {
+            {
+                let mut events = w.open_table(EVENTS)?;
+                for s in &c.done { events.remove(*s)?; }
+                let mut processed = w.open_table(PROCESSED)?;
+                let ran_at = now_ms();
+                for id in &c.done_ids { processed.insert(id.as_str(), ran_at)?; }
+            }
+            w.commit()?;
+            return Ok(None);
+        }
         let mut new_events = Vec::new();
         let mut new_replies = Vec::new();
         {
@@ -700,7 +734,7 @@ impl Store {
             }
         }
         w.commit()?;
-        Ok((new_events, new_replies))
+        Ok(Some((new_events, new_replies)))
     }
 
     // ---- replies ---------------------------------------------------------------------------------
@@ -911,5 +945,49 @@ mod tests {
         drop(s);
         let s = Store::open(d.path(), false).unwrap();
         assert_eq!(s.push(result("r3")).unwrap(), None);
+    }
+    #[test]
+    fn a_slice_of_a_thread_deleted_under_it_commits_nothing() {
+        // FF-DELETE-RACE 1fb8b949c1: an event stored just before DELETE, whose slice commits after it
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path(), false).unwrap();
+        let user = Event { id: "u1".into(), thread: "t1".into(), due_ms: 0, created_ms: 0, attempts: 0, kind: EventKind::User { text: "hi".into(), metadata: Value::Null } };
+        let seq = s.push(user.clone()).unwrap().unwrap();
+        s.delete_thread("t1").unwrap();
+        assert!(s.is_deleted("t1").unwrap());
+        let wake = Event { id: "w1".into(), thread: "t1".into(), due_ms: now_ms() + 60_000, created_ms: 0, attempts: 0, kind: EventKind::User { text: "later".into(), metadata: Value::Null } };
+        let c = Commit { thread: "t1", meta: ThreadMeta::default(), messages: vec![serde_json::json!({"role": "assistant", "content": "hi"})], done: vec![seq], done_ids: vec!["u1".into()],
+            replies: vec![("hi".into(), None, "text".into(), Value::Null)], events: vec![wake], invocations: vec![], new_threads: vec![("g1".into(), ThreadMeta::default())] };
+        assert!(s.commit(c).unwrap().is_none(), "the commit is dropped");
+        assert!(s.thread("t1").unwrap().is_none() && s.thread("g1").unwrap().is_none(), "no thread is made");
+        assert!(s.events().unwrap().is_empty() && s.replies(None).unwrap().is_empty(), "no wake-up and no reply");
+        assert!(s.is_processed("u1").unwrap(), "the consumed event counts as run");
+        // a thread that is there commits as before
+        let seq = s.push(Event { id: "u2".into(), ..user }).unwrap().unwrap();
+        assert!(!s.is_deleted("t1").unwrap());
+        let c = Commit { thread: "t1", meta: s.thread("t1").unwrap().unwrap(), messages: vec![], done: vec![seq], done_ids: vec!["u2".into()], replies: vec![], events: vec![], invocations: vec![], new_threads: vec![] };
+        assert!(s.commit(c).unwrap().is_some());
+    }
+
+    #[test]
+    fn tombstones_go_when_the_thread_is_made_again_or_after_a_week() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path(), false).unwrap();
+        let user = |t: &str| Event { id: format!("u-{t}"), thread: t.into(), due_ms: 0, created_ms: 0, attempts: 0, kind: EventKind::User { text: "hi".into(), metadata: Value::Null } };
+        s.push(user("t1")).unwrap();
+        s.delete_thread("t1").unwrap();
+        // /say with tools or an expert makes the id again through new_thread_with
+        s.new_thread_with("t1", None, Some(vec!["echo".into()]), &user("t1")).unwrap();
+        assert!(s.db.begin_read().unwrap().open_table(DELETED).unwrap().get("t1").unwrap().is_none(), "made again: no tombstone");
+        // a tombstone older than TOMBSTONE_KEEP_MS is pruned by the next delete; a fresh one stays
+        let w = s.db.begin_write().unwrap();
+        w.open_table(DELETED).unwrap().insert("old", now_ms() - TOMBSTONE_KEEP_MS - 1).unwrap();
+        w.open_table(DELETED).unwrap().insert("recent", now_ms() - 1000).unwrap();
+        w.commit().unwrap();
+        s.delete_thread("t1").unwrap();
+        let r = s.db.begin_read().unwrap();
+        let del = r.open_table(DELETED).unwrap();
+        assert!(del.get("old").unwrap().is_none(), "a week-old tombstone is gone");
+        assert!(del.get("recent").unwrap().is_some() && del.get("t1").unwrap().is_some());
     }
 }
