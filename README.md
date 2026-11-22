@@ -169,6 +169,11 @@ below explain each one; this is the list, with defaults.
 | `experts_dir`, `warm_on_start` | none, none | expert definitions, and the ones put into every node at boot |
 | `commission_steer`, `max_steer_scale` | off, 8 | whether a commissioned expert may steer, and how hard |
 | `read_roots` | none | where paths a model names may be read |
+| `default_timezone` | UTC | the zone a routine's `at` times are read in when it names none |
+| `routine_run_limit_s`, `routine_max_per_hour`, `run_keep`, `run_strip_tools` | 900, 12, 20, `["buzz_subscribe"]` | a new routine's run limit and hourly firing cap; closed runs kept per routine; tools a fresh run never gets |
+| `max_hops`, `max_handoffs_per_hour` | 6, 20 | hand-offs in a chain with no person in it, and per thread per hour |
+| `workspace_dir` | none (no workspace tools) | the workspace root: files agents keep between turns |
+| `workspace_agent_max_mib`, `workspace_agent_max_files`, `workspace_total_max_mib`, `workspace_total_max_files`, `workspace_min_free_gib` | 256, 2000, 4096, 50000, 40 | workspace limits: per agent folder, all agents, and the free space on the data directory's disk below which writes stop |
 | `park`, `park_dir`, `park_after_s`, `park_max_gib` | on, `<data_dir>/parked`, 300, 64 | parking |
 | `expert_states_max_gib` | 32 | the backstop cap on frozen expert states |
 | `compact_on_start`, `backup_every_h`, `backup_keep` | on, 24, 7 | the store's upkeep |
@@ -303,6 +308,10 @@ GET  /threads/{id}/messages[?view=live][&tail=N]   the store, or what the model 
 PUT  /threads/{id}/messages {messages}   a history for a thread that has none           operator token
 POST /threads/{id}/compact {focus?}      DELETE /threads/{id} (409 while a slice runs)  operator token
 POST /threads/{id}/cancel                stop its running slice now; nothing committed  operator token
+PUT  /threads/{id}/tools {tools}         another tool list for an existing thread (409 while a slice runs) operator token
+GET  /routines[?owner=T]  POST /routines {owner, name, prompt, trigger, run?}   GET|PATCH|DELETE /routines/{id}   operator token
+POST /routines/{id}/fire                 fire at the next tick (overlap and hourly cap still apply)        operator token
+POST /signals/{name} {text?}             fire the routines listening for it (cooldown: once when it ends)  operator token
 DELETE /threads/{id}?cancel=true         cancel the running slice, then delete          operator token
 POST /threads/{id}/priority              its turns go first for slots; DELETE unmarks    operator token
 GET  /dlq                 POST /dlq/redrive, /dlq/drop with {thread?}                  operator token
@@ -485,6 +494,58 @@ The paths a model names (a goldfish's `documents`, a commission's `reads`) are r
 and read only under `read_roots` (empty, the default: no files at all). FreeFitty's own data, park and config
 directories stay closed whatever `read_roots` says, since the config holds both tokens; expert definitions in
 `experts_dir` stay readable. Files the operator names (definitions, prompt files) are not checked.
+
+**The workspace.** With `workspace_dir` set, four opt-in tools exist: `workspace_read` (64 KiB a call, with the
+file's version), `workspace_list`, `workspace_write` (a whole file, up to 1 MiB, written to a part file and renamed;
+`if_match` takes the version a read gave and refuses the write if the file changed since) and `workspace_delete`.
+A path is `my/...`, the agent's own folder `<workspace_dir>/threads/<thread>/` (a goldfish's agent is its
+elephant), or `shared/...`, `<workspace_dir>/shared/` for every agent. `..`, absolute paths, symlinks out of the
+root and FreeFitty's own directories are refused; writes that grow past a limit say which one. The calls are RAP
+calls with the endpoint `local:workspace`: committed with the turn and run by a local worker after the commit (apart
+from the HTTP posts), their result queued as any tool's and the call dropped only once the result is stored, so a slice that runs again never repeats a write, and each operation is idempotent (a
+repeat after a crash finds the file already written). `my/MEMORY.md` is the agent's memory: a refocus of a thread
+with the tools stores a snapshot of it (up to 8 KiB) and shows it inside the `[Refocus.]` line, and the window's
+`[Paged.]` notice names the file. Only a thread whose list names the tools sees them; `PUT /threads/{id}/tools`
+gives an existing thread a new list, at the cost of one full re-read of its prompt (the list is part of it) and its
+parked state. Design: docs/design/standing-work.md.
+
+**Routines.** A routine is a standing duty: a named prompt owned by a thread, with a trigger: `every_s` (at least
+300), `at` local times of day (+ `days`, `timezone`, else `default_timezone`; a time a daylight-saving change skips
+moves forward, a time it repeats takes the first), `idle_s` (once each time nobody has written to the owner for that
+long; FreeFitty's own messages do not count, a subscription event, the way a Buzz member hears its people, does) or `signal`. Nothing waits in the queue: a tick once a second fires
+what is due, each firing one transaction that advances the routine and writes what it starts, with the next time
+counted from now, so after downtime a routine fires once. `at` routines start 0-120 s late by a fixed offset from
+their id, so many 08:00 duties do not start together. By default (`run = "fresh"`) a firing starts a short-lived
+thread `<owner>.rt-<name>-<id>-<n>` with the owner's tools (less `routine`, `goldfish`, `commission_expert` and
+`run_strip_tools`) and its workspace folder, told to finish with a one-line result; when it ends a turn with nothing
+out it closes, and its text becomes the routine's `last_result` in the same commit. The owner's conversation is not
+touched. A firing while the last run is still going is skipped; a run past `run_limit_s` is cancelled and closed with
+an error; one that dead-letters or fails closes the same way. The newest `run_keep` closed runs of each routine are
+kept to read and older ones are deleted in batches. With `run = "owner"` the prompt goes into the owner's
+conversation as `[Duty <name> fired at <time>] <prompt>`. A routine firing more than `max_per_hour` times pauses
+itself (the count survives re-enabling), and one whose owner closes or is deleted is disabled. An agent manages its
+own duties with the opt-in `routine` tool (`add`, `list`, `edit`, `enable`, `disable`, `delete`); a refocus of a
+thread with that tool shows its duty list inside the `[Refocus.]` line. FreeFitty's own user-role messages (duties,
+hand-offs, alerts) stay out of the `[Paged.]` notice's quotes.
+A `signal` routine fires when `POST /signals/{name}` names it (a pod script watching node health is one curl); a
+signal within `cooldown_s` (60) of the last firing fires once when the cooldown ends, and signals arriving while a
+firing waits merge into it, the newest text carried as `[Signal: ...]`; a signal that finds the routine's last run
+still going fires when it ends. A pause, an owner closing or being deleted,
+and three failed runs in a row each raise an alert: a reply of kind `alert` on `/output` (the Buzz side posts it to
+the owner's DM) and, when the owner is open, one `[FreeFitty] ...` message to it. Each thread carries `hops`, its
+distance from a person: 0 after a person's message or a subscription event (how a Buzz member hears its people;
+buzz-rap lets only the owner through by default), 1 in a routine's fresh run (a firing starts its own chain, so an
+agent nobody talks to does not climb toward the limit cycle after cycle), and a hand-off's target gets its sender's
+plus one; past `max_hops` a hand-off is refused, as is one past `max_handoffs_per_hour`.
+
+**Hand-off.** The opt-in `hand_off` tool (`thread`, `prompt`, `files`) queues a message on another existing, open
+thread: `[Hand-off from <sender>, hop <n>]` with the prompt and the named workspace files inline (up to 64 KiB).
+The target must exist (a message would otherwise make it, or bring a deleted thread back) and may not be the sender,
+a goldfish or a routine run. The hop and hourly checks run in the sender's slice and their record commits with it;
+the delivery runs on the local worker after the commit, the target's message first and the sender's confirmation
+after, each with an id from the call, so a crash in between repeats neither. Every routine run has `hand_off`, which
+is how a duty that found something reaches its owner. FreeFitty's own messages hold no live slot. The store is the only copy: Beekeeper and the
+phone read `GET /routines`.
 
 A goldfish sees and may call only the plain built-ins (the sleeps, `recall`, `refocus`, `experts`) and the tools
 it was granted: the call's `tools`, else its expert's `tools = [...]`, else none. An expert's tool list is part of

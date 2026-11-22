@@ -17,6 +17,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
+use crate::routines::{Routine, RoutineOf};
 
 const THREADS: TableDefinition<&str, &[u8]> = TableDefinition::new("threads");
 const MESSAGES: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("messages");
@@ -31,12 +32,16 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// Deleted threads (id -> when, ms): a tool result or a wake-up that arrives after DELETE /threads/{id} must not
 /// make the thread again and run a turn on it (FF-CLOSE-409 1569b7d055). A person's message may.
 const DELETED: TableDefinition<&str, u64> = TableDefinition::new("deleted");
+/// Routines (src/routines.rs), by id.
+const ROUTINES: TableDefinition<&str, &[u8]> = TableDefinition::new("routines");
 /// How long a deleted thread's tombstone is kept.
 const TOMBSTONE_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
 
 /// The layout of the tables above. Stored under meta "schema": a store written by a newer layout is refused, an older
 /// one is migrated step by step in `Store::open` (none needed yet: 1 is the layout every store so far has had).
 pub const SCHEMA: u64 = 1;
+/// Runs failing in a row before a routine's owner is alerted.
+pub const ALERT_ERRORS: u32 = 3;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -103,6 +108,13 @@ pub struct Compaction {
     /// The summary hit `compact_summary_tokens` and may be missing its end.
     #[serde(default)]
     pub truncated: bool,
+    /// The agent's `my/MEMORY.md` as it was at this refocus (threads with the workspace tools), and the thread's
+    /// standing duties then (threads with the routine tool): shown in the refocus line under headings added when the
+    /// view is rendered, so the facts survive the notes. Stored once, so replaying them costs no cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duties: Option<String>,
 }
 
 /// A preloaded expert: two messages (documents read, acknowledgement) a thread may start from, after the
@@ -199,6 +211,20 @@ pub struct ThreadMeta {
     /// Set on a goldfish: the elephant's thread and the call its answer returns as.
     #[serde(default)]
     pub goldfish_of: Option<GoldfishOf>,
+    /// Set on a routine's fresh run: the routine and its owner. The run closes when it has answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_of: Option<RoutineOf>,
+    /// When a person last spoke to this thread (a user event not marked synthetic); 0 = never. Idle routines
+    /// count from it: `updated_ms` moves on every commit.
+    #[serde(default)]
+    pub last_person_ms: u64,
+    /// How many hand-offs or firings away from a person this thread's current work is: 0 after a person's message,
+    /// a hand-off's target gets its sender's + 1, a routine run starts at 1. Past `max_hops` a hand-off is refused.
+    #[serde(default)]
+    pub hops: u64,
+    /// When this thread handed off in the last hour (the `max_handoffs_per_hour` guard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs_recent: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -249,6 +275,23 @@ pub struct Commit<'a> {
     /// Threads the slice starts (its goldfish), made in the same transaction as their first events: a slice that
     /// fails or is cancelled before its commit leaves none behind.
     pub new_threads: Vec<(String, ThreadMeta)>,
+    /// A routine run that answered: its routine records the result and is free to fire again, in this transaction.
+    pub run_done: Option<RunDone>,
+}
+
+/// What a routine's fresh run ended with.
+#[derive(Debug, Clone)]
+pub struct RunDone {
+    pub routine: String,
+    pub thread: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+}
+
+/// What firing a routine starts: its fresh run's thread, and the events to queue.
+pub struct Firing {
+    pub thread: Option<(String, ThreadMeta)>,
+    pub events: Vec<Event>,
 }
 
 pub struct Store {
@@ -292,6 +335,7 @@ impl Store {
             w.open_table(TOOLSETS)?;
             w.open_table(EXPERTS)?;
             w.open_table(DELETED)?;
+            w.open_table(ROUTINES)?;
             let mut meta = w.open_table(META)?;
             let schema = meta.get("schema")?.map(|v| v.value());
             match schema {
@@ -329,7 +373,7 @@ impl Store {
                     for e in src.iter()? { let (k, v) = e?; dst.insert(k.value(), v.value())?; }
                 })*};
             }
-            copy!(THREADS, MESSAGES, EVENTS, PROCESSED, DLQ, REPLIES, INVOCATIONS, TOOLSETS, EXPERTS, META);
+            copy!(THREADS, MESSAGES, EVENTS, PROCESSED, DLQ, REPLIES, INVOCATIONS, TOOLSETS, EXPERTS, DELETED, ROUTINES, META);
             w.commit()?;
         }
         std::fs::rename(&part, to).with_context(|| format!("renaming to {}", to.display()))?;
@@ -393,26 +437,55 @@ impl Store {
 
     /// Forget a thread: its messages, meta, replies and queued events. Dead letters stay until dropped.
     pub fn delete_thread(&self, thread: &str) -> Result<()> {
+        self.delete_threads(&[thread.to_owned()])
+    }
+
+    /// Forget several threads in one transaction (one scan of each table, however many). Routines they own are
+    /// disabled with the reason "owner deleted", in the same transaction.
+    pub fn delete_threads(&self, threads: &[String]) -> Result<()> {
+        if threads.is_empty() { return Ok(()); }
+        let set: std::collections::HashSet<&str> = threads.iter().map(String::as_str).collect();
         let w = self.db.begin_write()?;
+        let mut alerts: Vec<(String, String, Value)> = Vec::new();
+        let mut gone_md: std::collections::HashMap<String, Value> = Default::default();
         {
             let mut t = w.open_table(THREADS)?;
-            t.remove(thread)?;
             let mut m = w.open_table(MESSAGES)?;
-            let keys: Vec<u64> = m.range((thread, 0)..(thread, u64::MAX))?.map(|e| e.map(|(k, _)| k.value().1)).collect::<Result<_, _>>()?;
-            for k in keys { m.remove((thread, k))?; }
+            for thread in threads {
+                if let Some(old) = t.remove(thread.as_str())? { gone_md.insert(thread.clone(), dec::<ThreadMeta>(old.value()).map(|m| m.metadata).unwrap_or(Value::Null)); }
+                let keys: Vec<u64> = m.range((thread.as_str(), 0)..(thread.as_str(), u64::MAX))?.map(|e| e.map(|(k, _)| k.value().1)).collect::<Result<_, _>>()?;
+                for k in keys { m.remove((thread.as_str(), k))?; }
+            }
             let mut ev = w.open_table(EVENTS)?;
-            let seqs: Vec<u64> = ev.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Event>(v.value()).map(|e| e.thread == thread).unwrap_or(false)).map(|(k, _)| k.value()).collect();
+            let seqs: Vec<u64> = ev.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Event>(v.value()).map(|e| set.contains(e.thread.as_str())).unwrap_or(false)).map(|(k, _)| k.value()).collect();
             for s in seqs { ev.remove(s)?; }
             let mut rp = w.open_table(REPLIES)?;
-            let seqs: Vec<u64> = rp.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Reply>(v.value()).map(|r| r.thread == thread).unwrap_or(false)).map(|(k, _)| k.value()).collect();
+            let seqs: Vec<u64> = rp.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Reply>(v.value()).map(|r| set.contains(r.thread.as_str())).unwrap_or(false)).map(|(k, _)| k.value()).collect();
             for s in seqs { rp.remove(s)?; }
             // its dead letters and the invocations still to post, whose callbacks would otherwise recreate it
             let mut dlq = w.open_table(DLQ)?;
-            let seqs: Vec<u64> = dlq.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Event>(v.value()).map(|e| e.thread == thread).unwrap_or(false)).map(|(k, _)| k.value()).collect();
+            let seqs: Vec<u64> = dlq.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Event>(v.value()).map(|e| set.contains(e.thread.as_str())).unwrap_or(false)).map(|(k, _)| k.value()).collect();
             for s in seqs { dlq.remove(s)?; }
             let mut inv = w.open_table(INVOCATIONS)?;
-            let calls: Vec<String> = inv.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Invocation>(v.value()).map(|i| i.thread == thread).unwrap_or(false)).map(|(k, _)| k.value().to_owned()).collect();
+            let calls: Vec<String> = inv.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Invocation>(v.value()).map(|i| set.contains(i.thread.as_str())).unwrap_or(false)).map(|(k, _)| k.value().to_owned()).collect();
             for c in calls { inv.remove(c.as_str())?; }
+            // routines they own stop: nothing would hear their alerts, and a fresh run needs its owner's tool list
+            let mut rt = w.open_table(ROUTINES)?;
+            let owned: Vec<Routine> = rt.iter()?.filter_map(|e| e.ok()).filter_map(|(_, v)| dec::<Routine>(v.value()).ok()).filter(|r| set.contains(r.owner.as_str()) && r.enabled).collect();
+            let mut by_owner: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            for mut r in owned {
+                r.enabled = false;
+                r.paused_reason = Some("owner deleted".into());
+                r.running = None;
+                rt.insert(r.id.as_str(), enc(&r).as_slice())?;
+                by_owner.entry(r.owner.clone()).or_default().push(format!("{} ({})", r.name, r.id));
+            }
+            // one alert per owner, however many duties it had
+            for (o, names) in by_owner {
+                let md = gone_md.get(&o).cloned().unwrap_or(Value::Null);
+                alerts.push((o.clone(), format!("{} was deleted, so its duties were disabled: {} (PATCH /routines/{{id}} with owner and enabled to move one).", o, names.join(", ")), md));
+            }
+
             // and a result still on its way (a run the thread started before it was deleted) is dropped, not
             // turned into a fresh thread that answers it
             // tombstones quiet for a week go (Store::push renews one each time it turns an event away), so the
@@ -421,8 +494,10 @@ impl Store {
             let cut = now_ms().saturating_sub(TOMBSTONE_KEEP_MS);
             let old: Vec<String> = del.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| v.value() < cut).map(|(k, _)| k.value().to_owned()).collect();
             for k in old { del.remove(k.as_str())?; }
-            del.insert(thread, now_ms())?;
+            for thread in threads { del.insert(thread.as_str(), now_ms())?; }
         }
+        // after the tables above are closed (an alert opens some of them again); the reply outlives the thread
+        for (o, t, md) in alerts { Self::alert_with(&w, &o, &t, false, Some(md))?; }
         w.commit()?;
         Ok(())
     }
@@ -439,6 +514,17 @@ impl Store {
             seq = Self::next_seq(&mut meta)?;
             if ev.created_ms == 0 { ev.created_ms = now_ms(); }
             let mut threads = w.open_table(THREADS)?;
+            // FreeFitty's own messages (a hand-off) never make a thread, nor bring back a deleted one, nor go to a
+            // closed one: checked here, in the transaction that stores them, so no delete or close can slip between
+            let synthetic = matches!(&ev.kind, EventKind::User { metadata, .. } if metadata.get("synthetic").is_some());
+            if synthetic {
+                let open = threads.get(ev.thread.as_str())?.map(|v| dec::<ThreadMeta>(v.value())).transpose()?.is_some_and(|m| m.closed.is_none());
+                if !open {
+                    drop((threads, meta));
+                    w.commit()?;
+                    return Ok(None);
+                }
+            }
             if threads.get(ev.thread.as_str())?.is_none() {
                 let mut deleted = w.open_table(DELETED)?;
                 if deleted.get(ev.thread.as_str())?.is_some() {
@@ -644,6 +730,9 @@ impl Store {
             for (s, mut ev) in all {
                 if thread.is_some_and(|t| t != ev.thread) { continue; }
                 dlq.remove(s)?;
+                // a routine run its routine no longer follows is not reopened: its dead letter goes, nothing reruns
+                let run_closed = threads.get(ev.thread.as_str())?.map(|v| dec::<ThreadMeta>(v.value())).transpose()?.is_some_and(|m| m.routine_of.is_some() && m.closed.is_some());
+                if run_closed { continue; }
                 ev.attempts = 0;
                 ev.due_ms = 0;
                 let seq = Self::next_seq(&mut meta)?;
@@ -710,6 +799,13 @@ impl Store {
             let mut replies = w.open_table(REPLIES)?;
             let mut invocations = w.open_table(INVOCATIONS)?;
             let mut m = c.meta;
+            // the tool list is the operator's (PUT /threads/{id}/tools), never a slice's: a slice that read the thread
+            // before a change must not write the old list back
+            if let Some(stored) = threads.get(c.thread)?.map(|v| dec::<ThreadMeta>(v.value())).transpose()? {
+                m.tools = stored.tools;
+                // a thread closed under a running slice (a routine run past its limit) stays closed
+                if stored.closed.is_some() && m.closed.is_none() { m.closed = stored.closed; }
+            }
             for msg in &c.messages {
                 let b = enc(msg);
                 messages.insert((c.thread, m.messages), b.as_slice())?;
@@ -741,6 +837,8 @@ impl Store {
                 invocations.insert(inv.call.as_str(), enc(inv).as_slice())?;
             }
         }
+        // after the tables above are closed: an alert it raises opens some of them again
+        if let Some(d) = &c.run_done { new_events.extend(Self::apply_run_done(&w, d)?); }
         w.commit()?;
         Ok(Some((new_events, new_replies)))
     }
@@ -843,6 +941,220 @@ impl Store {
 
     // ---- compaction and experts -------------------------------------------------------------------
 
+    // ---- routines --------------------------------------------------------------------------------
+
+    pub fn routine(&self, id: &str) -> Result<Option<Routine>> {
+        let r = self.db.begin_read()?;
+        r.open_table(ROUTINES)?.get(id)?.map(|v| dec(v.value())).transpose()
+    }
+
+    pub fn routines(&self) -> Result<Vec<Routine>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(ROUTINES)?;
+        let mut out = Vec::new();
+        for e in t.iter()? { out.push(dec(e?.1.value())?); }
+        Ok(out)
+    }
+
+    /// Store a new routine; refused when its owner already has one of that name.
+    pub fn add_routine(&self, r: &Routine) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut t = w.open_table(ROUTINES)?;
+            let clash = t.iter()?.filter_map(|e| e.ok()).filter_map(|(_, v)| dec::<Routine>(v.value()).ok()).any(|x| x.owner == r.owner && x.name == r.name);
+            if clash { bail!("{} already has a routine named {:?}", r.owner, r.name); }
+            t.insert(r.id.as_str(), enc(r).as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Change a routine in one transaction; the routine as it is after, None when there is none.
+    pub fn update_routine(&self, id: &str, f: impl FnOnce(&mut Routine) -> Result<()>) -> Result<Option<Routine>> {
+        let w = self.db.begin_write()?;
+        let out;
+        {
+            let mut t = w.open_table(ROUTINES)?;
+            let found: Option<Routine> = t.get(id)?.map(|v| dec(v.value())).transpose()?;
+            out = match found {
+                Some(mut r) => {
+                    f(&mut r)?;
+                    t.insert(id, enc(&r).as_slice())?;
+                    Some(r)
+                }
+                None => None,
+            };
+        }
+        w.commit()?;
+        Ok(out)
+    }
+
+    pub fn delete_routine(&self, id: &str) -> Result<bool> {
+        let w = self.db.begin_write()?;
+        let found;
+        {
+            let mut t = w.open_table(ROUTINES)?;
+            found = t.remove(id)?.is_some();
+        }
+        w.commit()?;
+        Ok(found)
+    }
+
+    /// Fire (or decline to fire) a routine in one transaction: `f` sees the routine, its owner's meta and whether an
+    /// event whose id starts with a prefix is still queued, changes the routine as it decides, and returns what to
+    /// start. The routine, the run's thread and the events are written together, so a crash leaves either all of
+    /// a firing or none of it. The new events' seqs; None when the routine is gone.
+    pub fn fire_routine(&self, id: &str, f: impl FnOnce(&mut Routine, Option<&ThreadMeta>, &dyn Fn(&str) -> bool) -> Option<Firing>) -> Result<Option<Vec<u64>>> {
+        let w = self.db.begin_write()?;
+        let mut seqs = Vec::new();
+        {
+            let mut rt = w.open_table(ROUTINES)?;
+            let Some(mut r) = rt.get(id)?.map(|v| dec::<Routine>(v.value())).transpose()? else { return Ok(None) };
+            let mut threads = w.open_table(THREADS)?;
+            let owner: Option<ThreadMeta> = threads.get(r.owner.as_str())?.map(|v| dec(v.value())).transpose()?;
+            let mut events = w.open_table(EVENTS)?;
+            let queued_ids: Vec<String> = events.iter()?.filter_map(|e| e.ok()).filter_map(|(_, v)| dec::<Event>(v.value()).ok()).map(|e| e.id).collect();
+            let queued = |prefix: &str| queued_ids.iter().any(|i| i.starts_with(prefix));
+            let was_enabled = r.enabled;
+            let firing = f(&mut r, owner.as_ref(), &queued);
+            rt.insert(id, enc(&r).as_slice())?;
+            if was_enabled && !r.enabled {
+                let why = r.paused_reason.clone().unwrap_or_else(|| "disabled".into());
+                let open = owner.as_ref().is_some_and(|o| o.closed.is_none());
+                drop(events);
+                drop(threads);
+                seqs.extend(Self::alert(&w, &r.owner, &format!("Duty {} paused: {why}. It stays off until it is enabled again (routine enable, or PATCH /routines/{}).", r.name, r.id), open)?);
+                threads = w.open_table(THREADS)?;
+                events = w.open_table(EVENTS)?;
+            }
+            if let Some(fi) = firing {
+                if let Some((t, tm)) = &fi.thread {
+                    if threads.get(t.as_str())?.is_none() { threads.insert(t.as_str(), enc(tm).as_slice())?; }
+                    w.open_table(DELETED)?.remove(t.as_str())?;
+                }
+                let mut meta = w.open_table(META)?;
+                for mut ev in fi.events {
+                    let seq = Self::next_seq(&mut meta)?;
+                    if ev.created_ms == 0 { ev.created_ms = now_ms(); }
+                    events.insert(seq, enc(&ev).as_slice())?;
+                    seqs.push(seq);
+                }
+            }
+        }
+        w.commit()?;
+        Ok(Some(seqs))
+    }
+
+    /// A fresh run ended outside a slice's commit (its run limit passed, it dead-lettered, a fatal error): the run's
+    /// thread is closed with `why`, its queued events are dropped, and its routine records the end.
+    pub fn end_run(&self, d: &RunDone, why: &str) -> Result<Vec<u64>> {
+        let w = self.db.begin_write()?;
+        {
+            let mut threads = w.open_table(THREADS)?;
+            let found: Option<ThreadMeta> = threads.get(d.thread.as_str())?.map(|v| dec(v.value())).transpose()?;
+            if let Some(mut m) = found {
+                if m.closed.is_none() { m.closed = Some(why.to_owned()); }
+                threads.insert(d.thread.as_str(), enc(&m).as_slice())?;
+            }
+            let mut ev = w.open_table(EVENTS)?;
+            let seqs: Vec<u64> = ev.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Event>(v.value()).map(|e| e.thread == d.thread).unwrap_or(false)).map(|(k, _)| k.value()).collect();
+            for s in seqs { ev.remove(s)?; }
+            // and its calls still to post or run: nothing will read their results
+            let mut inv = w.open_table(INVOCATIONS)?;
+            let calls: Vec<String> = inv.iter()?.filter_map(|e| e.ok()).filter(|(_, v)| dec::<Invocation>(v.value()).map(|i| i.thread == d.thread).unwrap_or(false)).map(|(k, _)| k.value().to_owned()).collect();
+            for c in calls { inv.remove(c.as_str())?; }
+        }
+        let seqs = Self::apply_run_done(&w, d)?;
+        w.commit()?;
+        Ok(seqs)
+    }
+
+    fn apply_run_done(w: &redb::WriteTransaction, d: &RunDone) -> Result<Vec<u64>> {
+        let mut rt = w.open_table(ROUTINES)?;
+        let found: Option<Routine> = rt.get(d.routine.as_str())?.map(|v| dec(v.value())).transpose()?;
+        if let Some(mut r) = found {
+            let before = r.errors_in_row;
+            r.run_ended(d);
+            rt.insert(d.routine.as_str(), enc(&r).as_slice())?;
+            if before < ALERT_ERRORS && r.errors_in_row >= ALERT_ERRORS {
+                drop(rt);
+                let open = w.open_table(THREADS)?.get(r.owner.as_str())?.map(|v| dec::<ThreadMeta>(v.value())).transpose()?.is_some_and(|o| o.closed.is_none());
+                return Self::alert(w, &r.owner, &format!("Duty {}: its last {} runs failed; the last error: {}", r.name, r.errors_in_row, r.last_error.as_deref().unwrap_or("?")), open);
+            }
+        }
+        Ok(vec![])
+    }
+
+    /// An alert for a routine's owner: a reply of kind `alert` on /output (what the Buzz side posts to the owner's DM,
+    /// so it reaches a person even when the owner's model does not relay it, or the owner is closed), and, when the
+    /// owner is open, one `[FreeFitty]` message to it. The new event seqs.
+    fn alert(w: &redb::WriteTransaction, owner: &str, text: &str, owner_open: bool) -> Result<Vec<u64>> {
+        Self::alert_with(w, owner, text, owner_open, None)
+    }
+
+    /// `alert`, with the owner's metadata given (a deleted owner's, read before its row went: the Buzz side routes an
+    /// alert by it).
+    fn alert_with(w: &redb::WriteTransaction, owner: &str, text: &str, owner_open: bool, md: Option<Value>) -> Result<Vec<u64>> {
+        let mut meta = w.open_table(META)?;
+        let md = match md { Some(m) => m, None => w.open_table(THREADS)?.get(owner)?.map(|v| dec::<ThreadMeta>(v.value()).map(|m| m.metadata).unwrap_or(Value::Null)).unwrap_or(Value::Null) };
+        let seq = Self::next_seq(&mut meta)?;
+        let r = Reply { seq, thread: owner.to_owned(), text: format!("[FreeFitty] {text}"), reply_to: None, kind: "alert".into(), metadata: md, created_ms: now_ms() };
+        w.open_table(REPLIES)?.insert(seq, enc(&r).as_slice())?;
+        tracing::warn!("{owner}: alert: {text}");
+        let mut out = Vec::new();
+        if owner_open {
+            let seq = Self::next_seq(&mut meta)?;
+            let ev = Event { id: format!("alert-{}-{seq}", crate::rap::short_hash(text)), thread: owner.to_owned(), due_ms: 0, created_ms: now_ms(), attempts: 0,
+                             kind: EventKind::User { text: format!("[FreeFitty] {text}"), metadata: serde_json::json!({"synthetic": "alert"}) } };
+            w.open_table(EVENTS)?.insert(seq, enc(&ev).as_slice())?;
+            out.push(seq);
+        }
+        Ok(out)
+    }
+
+    /// A signal: every enabled routine listening for `name` fires at the next tick, or, within its cooldown after
+    /// its last firing, once when the cooldown ends; a signal arriving while a firing already waits merges into it
+    /// (its text replaces the waiting one's). The routines and when each fires, in one transaction.
+    pub fn signal(&self, name: &str, text: Option<&str>, now: u64) -> Result<Vec<(String, u64)>> {
+        let w = self.db.begin_write()?;
+        let mut out = Vec::new();
+        {
+            let mut rt = w.open_table(ROUTINES)?;
+            let hits: Vec<Routine> = rt.iter()?.filter_map(|e| e.ok()).filter_map(|(_, v)| dec::<Routine>(v.value()).ok())
+                .filter(|r| r.enabled && matches!(&r.trigger, crate::routines::Trigger::Signal { name: n, .. } if n == name)).collect();
+            for mut r in hits {
+                let cooldown = match &r.trigger { crate::routines::Trigger::Signal { cooldown_s, .. } => cooldown_s * 1000, _ => 0 };
+                if r.signal_due_ms == 0 {
+                    let open_at = r.last_fired_ms + cooldown;
+                    r.signal_due_ms = if r.last_fired_ms > 0 && now < open_at { open_at } else { now };
+                }
+                if let Some(t) = text { r.signal_text = Some(t.chars().take(2000).collect()); }
+                out.push((r.id.clone(), r.signal_due_ms));
+                rt.insert(r.id.as_str(), enc(&r).as_slice())?;
+            }
+        }
+        w.commit()?;
+        Ok(out)
+    }
+
+    /// Give an existing thread another tool list (None = every tool but the opt-in ones). Whether it existed.
+    pub fn set_tools(&self, thread: &str, tools: Option<Vec<String>>) -> Result<bool> {
+        let w = self.db.begin_write()?;
+        let found;
+        {
+            let mut threads = w.open_table(THREADS)?;
+            let m = threads.get(thread)?.map(|v| dec::<ThreadMeta>(v.value())).transpose()?;
+            found = m.is_some();
+            if let Some(mut m) = m {
+                m.tools = tools;
+                m.node = None;
+                threads.insert(thread, enc(&m).as_slice())?;
+            }
+        }
+        w.commit()?;
+        Ok(found)
+    }
+
     /// Record a refocus: its own transaction, touching only the thread's compactions and node, so a crash
     /// between it and the slice's commit leaves a consistent thread (the events are still queued; the
     /// re-run finds the compacted view and does not summarize again).
@@ -915,11 +1227,17 @@ mod tests {
             let s = Store::open(d.path(), true).unwrap();
             let ev = Event { id: "e1".into(), thread: "t1".into(), due_ms: 0, created_ms: 0, attempts: 0, kind: EventKind::User { text: "hi".into(), metadata: Value::Null } };
             s.push(ev).unwrap();
+            let r = crate::routines::Routine { id: "r-1".into(), owner: "t1".into(), name: "x".into(), prompt: "p".into(), trigger: crate::routines::Trigger::Every { seconds: 600 },
+                run: Default::default(), enabled: true, paused_reason: None, next_due_ms: 0, fire_now: false, last_fired_ms: 0, fired_recent: vec![], max_per_hour: 12,
+                running: None, run_limit_s: 900, last_result: None, last_error: None, errors_in_row: 0, fires: 0, skipped: 0, idle_fired_for: 0, signal_due_ms: 0,
+                signal_text: None, signal_waiting: false, created_ms: 0, created_by: "t".into() };
+            s.add_routine(&r).unwrap();
             let b = d.path().join("snap.redb");
             assert!(s.backup(&b).unwrap() > 0);
             assert_eq!(Store::schema_of(&b).unwrap(), SCHEMA);
             let back = Database::open(&b).unwrap();
             assert!(back.begin_read().unwrap().open_table(THREADS).unwrap().get("t1").unwrap().is_some(), "the snapshot holds the thread");
+            assert!(back.begin_read().unwrap().open_table(ROUTINES).unwrap().get("r-1").unwrap().is_some(), "and the routines");
             let w = s.db.begin_write().unwrap();
             w.open_table(META).unwrap().insert("schema", SCHEMA + 1).unwrap();
             w.commit().unwrap();
@@ -927,6 +1245,64 @@ mod tests {
         let e = Store::open(d.path(), false).err().expect("refused");
         assert!(e.to_string().contains("newer freefitty"), "{e}");
     }
+    #[test]
+    fn three_failed_runs_in_a_row_alert_the_owner_once() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path(), false).unwrap();
+        s.new_thread("agent", &ThreadMeta::default()).unwrap();
+        let r = crate::routines::Routine { id: "r-1".into(), owner: "agent".into(), name: "x".into(), prompt: "p".into(), trigger: crate::routines::Trigger::Every { seconds: 600 },
+            run: Default::default(), enabled: true, paused_reason: None, next_due_ms: 0, fire_now: false, last_fired_ms: 0, fired_recent: vec![], max_per_hour: 12,
+            running: None, run_limit_s: 900, last_result: None, last_error: None, errors_in_row: 0, fires: 0, skipped: 0, idle_fired_for: 0, signal_due_ms: 0,
+            signal_text: None, signal_waiting: false, created_ms: 0, created_by: "t".into() };
+        s.add_routine(&r).unwrap();
+        for i in 0..4 {
+            let t = format!("agent.rt-x-{i}");
+            s.new_thread(&t, &ThreadMeta::default()).unwrap();
+            let tt = t.clone();
+            s.update_routine("r-1", move |r| { r.running = Some(crate::routines::Running { thread: tt, since_ms: 0 }); Ok(()) }).unwrap();
+            s.end_run(&RunDone { routine: "r-1".into(), thread: t, result: None, error: Some(format!("boom {i}")) }, "failed").unwrap();
+        }
+        let alerts: Vec<Reply> = s.replies(Some("agent")).unwrap().into_iter().filter(|r| r.kind == "alert").collect();
+        assert_eq!(alerts.len(), 1, "once, at the third: {alerts:?}");
+        assert!(alerts[0].text.contains("its last 3 runs failed; the last error: boom 2"), "{}", alerts[0].text);
+        assert!(s.events().unwrap().iter().any(|(_, e)| e.thread == "agent" && matches!(&e.kind, EventKind::User { text, .. } if text.starts_with("[FreeFitty] Duty x"))), "the open owner is told");
+        assert!(s.thread("agent.rt-x-0").unwrap().unwrap().closed.is_some(), "end_run closes the run");
+    }
+
+    #[test]
+    fn freefittys_own_messages_never_make_bring_back_or_reach_a_closed_thread() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path(), false).unwrap();
+        let ho = |t: &str| Event { id: format!("handoff-{t}"), thread: t.into(), due_ms: 0, created_ms: 0, attempts: 0,
+                                   kind: EventKind::User { text: "[Hand-off from a, hop 1]\n\nx".into(), metadata: serde_json::json!({"synthetic": "hand_off"}) } };
+        assert!(s.push(ho("nobody")).unwrap().is_none() && s.thread("nobody").unwrap().is_none(), "a missing thread is not made");
+        s.new_thread("gone", &ThreadMeta::default()).unwrap();
+        s.delete_thread("gone").unwrap();
+        assert!(s.push(ho("gone")).unwrap().is_none() && s.thread("gone").unwrap().is_none() && s.is_deleted("gone").unwrap(), "a deleted one stays deleted");
+        s.new_thread("shut", &ThreadMeta { closed: Some("x".into()), ..Default::default() }).unwrap();
+        assert!(s.push(ho("shut")).unwrap().is_none(), "a closed one gets nothing");
+        s.new_thread("open", &ThreadMeta::default()).unwrap();
+        assert!(s.push(ho("open")).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_redrive_does_not_reopen_a_closed_routine_run() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path(), false).unwrap();
+        let run = ThreadMeta { routine_of: Some(crate::routines::RoutineOf { routine: "r-1".into(), owner: "agent".into() }), closed: Some("routine run done".into()), ..Default::default() };
+        s.new_thread("agent.rt-x-1", &run).unwrap();
+        s.new_thread("plain", &ThreadMeta { closed: Some("boom".into()), ..Default::default() }).unwrap();
+        for t in ["agent.rt-x-1", "plain"] {
+            let seq = s.push(Event { id: format!("e-{t}"), thread: t.into(), due_ms: 0, created_ms: 0, attempts: 0, kind: EventKind::User { text: "x".into(), metadata: Value::Null } }).unwrap().unwrap();
+            s.bury(&[seq], t, "test").unwrap();
+        }
+        let back = s.redrive(None).unwrap();
+        assert_eq!(back.iter().map(|(_, e)| e.thread.as_str()).collect::<Vec<_>>(), vec!["plain"], "the run's dead letter is dropped, not run");
+        assert!(s.dlq().unwrap().is_empty());
+        assert!(s.thread("agent.rt-x-1").unwrap().unwrap().closed.is_some(), "the run stays closed");
+        assert!(s.thread("plain").unwrap().unwrap().closed.is_none(), "a plain thread reopens as before");
+    }
+
     #[test]
     fn a_deleted_thread_is_not_made_again_by_a_late_result() {
         // FF-CLOSE-409 1569b7d055: a run a thread started before DELETE posts its result afterwards
@@ -965,7 +1341,7 @@ mod tests {
         assert!(s.is_deleted("t1").unwrap());
         let wake = Event { id: "w1".into(), thread: "t1".into(), due_ms: now_ms() + 60_000, created_ms: 0, attempts: 0, kind: EventKind::User { text: "later".into(), metadata: Value::Null } };
         let c = Commit { thread: "t1", meta: ThreadMeta::default(), messages: vec![serde_json::json!({"role": "assistant", "content": "hi"})], done: vec![seq], done_ids: vec!["u1".into()],
-            replies: vec![("hi".into(), None, "text".into(), Value::Null)], events: vec![wake], invocations: vec![], new_threads: vec![("g1".into(), ThreadMeta::default())] };
+            replies: vec![("hi".into(), None, "text".into(), Value::Null)], events: vec![wake], invocations: vec![], new_threads: vec![("g1".into(), ThreadMeta::default())], run_done: None };
         assert!(s.commit(c).unwrap().is_none(), "the commit is dropped");
         assert!(s.thread("t1").unwrap().is_none() && s.thread("g1").unwrap().is_none(), "no thread is made");
         assert!(s.events().unwrap().is_empty() && s.replies(None).unwrap().is_empty(), "no wake-up and no reply");
@@ -973,7 +1349,7 @@ mod tests {
         // a thread that is there commits as before
         let seq = s.push(Event { id: "u2".into(), ..user }).unwrap().unwrap();
         assert!(!s.is_deleted("t1").unwrap());
-        let c = Commit { thread: "t1", meta: s.thread("t1").unwrap().unwrap(), messages: vec![], done: vec![seq], done_ids: vec!["u2".into()], replies: vec![], events: vec![], invocations: vec![], new_threads: vec![] };
+        let c = Commit { thread: "t1", meta: s.thread("t1").unwrap().unwrap(), messages: vec![], done: vec![seq], done_ids: vec!["u2".into()], replies: vec![], events: vec![], invocations: vec![], new_threads: vec![], run_done: None };
         assert!(s.commit(c).unwrap().is_some());
     }
 

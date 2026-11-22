@@ -149,14 +149,19 @@ pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending
     let mut stubs_placed = false;
     if let Some(c) = meta.compactions.last() {
         let focus = c.focus.as_deref().map(|f| format!(" Focus: {f}")).unwrap_or_default();
-        v.push(json!({"role": "user", "content": format!("[Refocus. The conversation so far is replaced by your notes, which follow.{focus}]")}));
+        // the memory snapshot goes inside this line: the notes message may carry stub calls the tail's results follow
+        let memory = c.memory.as_deref().map(|m| format!("\n[Your memory file my/{} as of this refocus:]\n{m}", crate::workspace::MEMORY)).unwrap_or_default()
+            + &c.duties.as_deref().map(|d| format!("\n[Your standing duties as of this refocus:]\n{d}")).unwrap_or_default();
+        v.push(json!({"role": "user", "content": format!("[Refocus. The conversation so far is replaced by your notes, which follow.{focus}]{memory}")}));
         let mut notes = json!({"role": "assistant", "content": c.summary});
         if !stubs.is_empty() && from == low { notes["tool_calls"] = Value::Array(stubs.clone()); stubs_placed = true; }
         v.push(notes);
     }
     if from > low {
         let resident: Vec<u64> = meta.resident.iter().copied().filter(|&i| (i as usize) < from).collect();
-        v.push(json!({"role": "user", "content": format!("{}{}", window::notice(history, low, from), window::resident_text(history, &resident))}));
+        // one fixed sentence for a thread with the workspace: it changes only with the tool list, never between cuts
+        let memory = if crate::workspace::listed(meta.tools.as_deref()) { format!(" Your memory file is my/{}.", crate::workspace::MEMORY) } else { String::new() };
+        v.push(json!({"role": "user", "content": format!("{}{memory}{}", window::notice(history, low, from), window::resident_text(history, &resident))}));
         if !stubs.is_empty() { v.push(json!({"role": "assistant", "content": "", "tool_calls": stubs.clone()})); stubs_placed = true; }
     }
     if !stubs.is_empty() && !stubs_placed {
@@ -249,7 +254,7 @@ impl Engine {
                 self.router.end_live(thread);
                 let done: Vec<u64> = batch.iter().map(|(s, _)| *s).collect();
                 let done_ids: Vec<String> = batch.iter().map(|(_, e)| e.id.clone()).collect();
-                self.store.commit(Commit { thread, meta: Default::default(), messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![] })?;
+                self.store.commit(Commit { thread, meta: Default::default(), messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![], run_done: None })?;
                 return Ok(Outcome::Done);
             }
             Err(false) => Default::default(),
@@ -257,6 +262,15 @@ impl Engine {
         // the view's named events: a cut, a paging batch, a refocus (images fade only at one of them)
         let marks = (meta.window_from, meta.paged_before, meta.compactions.len());
         if let Some(why) = &meta.closed {
+            // a routine run that has ended: a late result or a firing's leftover is consumed without a turn, not
+            // dead-lettered (its routine no longer follows it, and a redrive would reopen it)
+            if meta.routine_of.is_some() {
+                tracing::info!("{thread}: routine run is closed ({why}); {} late event(s) dropped", batch.len());
+                let done: Vec<u64> = batch.iter().map(|(s, _)| *s).collect();
+                let done_ids: Vec<String> = batch.iter().map(|(_, e)| e.id.clone()).collect();
+                self.store.commit(Commit { thread, meta, messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![], run_done: None })?;
+                return Ok(Outcome::Done);
+            }
             return Ok(Outcome::Fatal(format!("thread is closed: {why}")));
         }
         // events already run (a redrive of something that had committed) are consumed without effect
@@ -271,7 +285,7 @@ impl Engine {
         let done: Vec<u64> = batch.iter().map(|(s, _)| *s).collect();
         let done_ids: Vec<String> = batch.iter().map(|(_, e)| e.id.clone()).collect();
         if live.is_empty() {
-            self.store.commit(Commit { thread, meta, messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![] })?;
+            self.store.commit(Commit { thread, meta, messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![], run_done: None })?;
             return Ok(Outcome::Done);
         }
 
@@ -287,10 +301,16 @@ impl Engine {
                 EventKind::User { text, .. } if !self.cfg.test_panic_on.is_empty() && *text == self.cfg.test_panic_on => {
                     panic!("test_panic_on: {text}");
                 }
-                EventKind::User { text, .. } => {
+                EventKind::User { text, metadata } => {
                     // a person may speak while tool calls are outstanding: the calls stay pending and their
                     // results land later as tool messages (the templates render that)
                     new_messages.push(json!({"role": "user", "content": text}));
+                    // what FreeFitty itself says (a duty firing, a hand-off, an alert) is not a person speaking
+                    if metadata.get("synthetic").is_none() { meta.last_person_ms = now_ms(); meta.hops = 0; }
+                    // a hand-off carries its chain's length: the work it brings is that many steps from a person
+                    if metadata.get("synthetic").and_then(|s| s.as_str()) == Some("hand_off") {
+                        if let Some(h) = metadata.get("hops").and_then(|h| h.as_u64()) { meta.hops = meta.hops.max(h); }
+                    }
                     reply_to = Some(ev.id.clone());
                 }
                 EventKind::ToolResult { call, text, images, .. } => {
@@ -310,6 +330,10 @@ impl Engine {
                     if !images.is_empty() { image_messages.push(window::image_message(&format!("[image(s) from tool call {shown_id}]"), images)); }
                 }
                 EventKind::Subscription { call, text, r#final } => {
+                    // how a Buzz member hears its people (buzz-rap subscriptions, owner-only by default): contact for
+                    // Idle routines, and the start of a fresh chain of hand-offs
+                    meta.last_person_ms = now_ms();
+                    meta.hops = 0;
                     if *r#final { meta.pending.retain(|p| &p.id != call); }
                     new_messages.push(json!({"role": "user", "content": format!("[event for tool call {call}] {text}")}));
                 }
@@ -338,7 +362,7 @@ impl Engine {
         if latest_out > 0 && live.iter().all(|(_, e)| matches!(e.kind, EventKind::ToolResult { .. })) {
             let answered = live.len();
             tracing::info!("{thread}: {answered} result(s) in; waiting for {latest_out} call(s) of its latest turn before it runs");
-            self.store.commit(Commit { thread, meta, messages: new_messages, done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![] })?;
+            self.store.commit(Commit { thread, meta, messages: new_messages, done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![], run_done: None })?;
             return Ok(Outcome::Done);
         }
 
@@ -379,7 +403,7 @@ impl Engine {
         }
         if new_messages.is_empty() {
             // only a refocus was asked for: no turn
-            self.store.commit(Commit { thread, meta, messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![] })?;
+            self.store.commit(Commit { thread, meta, messages: vec![], done, done_ids, replies: vec![], events: vec![], invocations: vec![], new_threads: vec![], run_done: None })?;
             return Ok(Outcome::Done);
         }
 
@@ -606,13 +630,30 @@ impl Engine {
                         meta.pending.push(call.pending());
                         reply_text.push_str(&format!("\n[Tool Call: refocus with arguments {}]", call.args));
                     }
+                    rap_name if rap_name == crate::routines::HAND_OFF && allowed.contains(rap_name) && meta.goldfish_of.is_some() => {
+                        recalled.push((call.clone(), "Error: a goldfish cannot hand off; say in your answer who should get what".into()));
+                    }
+                    rap_name if rap_name == crate::routines::HAND_OFF && allowed.contains(rap_name) && let Err(why) = crate::routines::handoff_check(&meta, &self.cfg, now_ms()) => {
+                        // the guards are checked here, in the sender's slice, so their record commits with it
+                        tracing::warn!("{thread}: hand-off refused: {why}");
+                        events.push(wake(thread, call, 0, format!("Error: {why}")));
+                        meta.pending.push(call.pending());
+                        reply_text.push_str(&format!("\n[Tool Call: hand_off with arguments {}]", call.args));
+                    }
                     name => match tools.get(name).filter(|_| allowed.contains(name)) {
                         Some(tool) => {
+                            let mut args = call.args.clone();
+                            if name == crate::routines::HAND_OFF {
+                                let now = now_ms();
+                                meta.handoffs_recent.retain(|&t| t + 3_600_000 > now);
+                                meta.handoffs_recent.push(now);
+                                if let Value::Object(m) = &mut args { m.insert("_hops".into(), json!(meta.hops + 1)); }
+                            }
                             invocations.push(Invocation {
                                 call: call.id.clone(),
                                 thread: thread.to_owned(),
                                 endpoint: tool.endpoint.clone(),
-                                body: rap::invocation(thread, &call.id, call.provider_call_id.as_deref(), name, call.args.clone(), &self.callback_url),
+                                body: rap::invocation(thread, &call.id, call.provider_call_id.as_deref(), name, args, &self.callback_url),
                                 attempts: 0,
                                 created_ms: 0,
                                 next_ms: 0,
@@ -694,10 +735,21 @@ impl Engine {
                 tracing::info!("{thread}: answered {}", g.thread);
             }
         }
+        // a routine's fresh run that ended a turn with nothing out has answered: its text is the routine's result,
+        // recorded in this commit, and the run is done (a wait on events alone counts as an end: nothing would wake it)
+        let mut run_done = None;
+        if let Some(ro) = meta.routine_of.clone() {
+            if !out && meta.pending.is_empty() && meta.closed.is_none() && !events.iter().any(|e| e.thread == thread) {
+                let answer = text_for_elephant(&new_messages);
+                meta.closed = Some("routine run done".into());
+                run_done = Some(crate::store::RunDone { routine: ro.routine, thread: thread.to_owned(), result: Some(if answer.is_empty() { "(the run ended without a result)".into() } else { answer }), error: None });
+                tracing::info!("{thread}: routine run done");
+            }
+        }
         let node = meta.node.clone();
         let closed = meta.closed.is_some();
         let covered = meta.node.as_deref().map_or(meta.prompt_tokens.saturating_sub(64), |n| self.cfg.min_cover(n, meta.prompt_tokens));
-        if self.store.commit(Commit { thread, meta, messages: new_messages, done, done_ids, replies, events, invocations, new_threads })?.is_none() {
+        if self.store.commit(Commit { thread, meta, messages: new_messages, done, done_ids, replies, events, invocations, new_threads, run_done })?.is_none() {
             // deleted while the slice ran: its calls, replies and goldfish are not written, so none of them acts
             tracing::info!("{thread}: deleted while its slice ran; nothing committed");
             self.router.end_live(thread);
@@ -872,6 +924,14 @@ impl Engine {
     }
 
     /// The error result a failed goldfish owes its elephant, if the thread is one.
+    /// A routine's fresh run that failed outside a commit (dead-lettered, a fatal error): close it and record the
+    /// error on its routine, which may then fire again.
+    pub fn routine_run_failed(&self, thread: &str, why: &str) {
+        let Some(ro) = self.store.thread(thread).ok().flatten().and_then(|m| m.routine_of) else { return };
+        let d = crate::store::RunDone { routine: ro.routine, thread: thread.to_owned(), result: None, error: Some(why.to_owned()) };
+        if let Err(e) = self.store.end_run(&d, "routine run failed") { tracing::error!("{thread}: {e:#}"); }
+    }
+
     pub fn goldfish_failed(&self, thread: &str, why: &str) -> Option<Event> {
         let g = self.store.thread(thread).ok().flatten()?.goldfish_of?;
         Some(Event { id: format!("goldfish-{}", g.call), thread: g.thread, due_ms: 0, created_ms: 0, attempts: 0,
@@ -1110,7 +1170,14 @@ impl Engine {
                 body["messages"].as_array_mut().unwrap().last_mut().unwrap()["content"] = json!(format!("{instruction}\n\nWrite at most half of what you would otherwise; the previous attempt was cut off."));
             }
         }
-        let c = Compaction { from: keep_from, summary, focus, at_ms: now_ms(), summarized: keep_from - from, tokens_before: est, truncated };
+        // a thread with the workspace keeps its memory file across the notes: a snapshot taken now, shown in the line
+        let memory = if crate::workspace::listed(meta.tools.as_deref()) {
+            crate::workspace::Workspace::from_cfg(&self.cfg).and_then(|w| w.memory(&crate::workspace::Workspace::agent_of(&self.store, thread)))
+        } else { None };
+        // and its standing duties, when it may have any
+        let duties = meta.tools.as_deref().is_some_and(|t| t.iter().any(|n| n == crate::routines::TOOL))
+            .then(|| crate::routines::duty_lines(&self.store, &self.cfg, thread));
+        let c = Compaction { from: keep_from, summary, focus, at_ms: now_ms(), summarized: keep_from - from, tokens_before: est, truncated, memory, duties };
         self.store.compact(thread, &c)?;
         tracing::info!("{thread}: refocused at {keep_from} ({} messages folded, ~{est} tokens before{})", c.summarized, if truncated { ", notes truncated" } else { "" });
         Ok(Refocused::Done(c))
@@ -1343,7 +1410,7 @@ mod tests {
         ];
         let mut meta = ThreadMeta::default();
         assert_eq!(live_view(&prefix, &meta, &history, &pending, 0).len(), 4);
-        meta.compactions.push(Compaction { from: 1, summary: "notes".into(), focus: Some("f".into()), at_ms: 0, summarized: 1, tokens_before: 0, truncated: false });
+        meta.compactions.push(Compaction { from: 1, summary: "notes".into(), focus: Some("f".into()), at_ms: 0, summarized: 1, tokens_before: 0, truncated: false, memory: None, duties: None });
         let v = live_view(&prefix, &meta, &history, &pending, 0);
         assert_eq!(v.len(), 1 + 2 + 2);
         assert_eq!(v[2]["content"], "notes");

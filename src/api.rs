@@ -68,6 +68,11 @@ pub fn routes(app: Arc<App>) -> AxumRouter {
         .route("/threads/{id}", get(thread).delete(delete_thread))
         .route("/threads/{id}/messages", get(messages).put(import_messages))
         .route("/threads/{id}/compact", post(compact))
+        .route("/threads/{id}/tools", axum::routing::put(set_tools))
+        .route("/routines", get(routines_list).post(routines_add))
+        .route("/routines/{id}", get(routine_get).patch(routine_edit).delete(routine_delete))
+        .route("/routines/{id}/fire", post(routine_fire))
+        .route("/signals/{name}", post(signal))
         .route("/threads/{id}/cancel", post(cancel_thread))
         .route("/threads/{id}/priority", post(priority_on).delete(priority_off))
         .route("/experts", get(experts_list))
@@ -123,8 +128,17 @@ async fn health(State(app): Shared) -> Json<Value> {
         "queue": app.queue.stats(),
         "store": app.store.counts().unwrap_or(Value::Null),
         "tools": app.tools.current().await.defs.len(),
+        "routines": routine_counts(&app),
         "prompt": {"hoisted": app.engine.hoisted.iter().map(|h| json!({"command": h.command, "version": h.version})).collect::<Vec<_>>()},
     }))
+}
+
+fn routine_counts(app: &App) -> Value {
+    let rs = app.store.routines().unwrap_or_default();
+    let now = now_ms();
+    let next = rs.iter().filter(|r| r.enabled && r.next_due_ms > 0).map(|r| r.next_due_ms.saturating_sub(now) / 1000).min();
+    json!({"enabled": rs.iter().filter(|r| r.enabled).count(), "paused": rs.iter().filter(|r| !r.enabled && r.paused_reason.is_some()).count(),
+           "running": rs.iter().filter(|r| r.running.is_some()).count(), "next_due_s": next})
 }
 
 /// What was hoisted into the system prompt at start, each command run again now: `stale` where its output has
@@ -233,7 +247,7 @@ async fn say(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
             return err(StatusCode::BAD_REQUEST, "tools must be up to 256 names of 1-64 characters");
         }
         if existing.as_ref().is_some_and(|t| t.tools.as_ref() != Some(tools)) {
-            return err(StatusCode::CONFLICT, "the thread exists with another tool list; tools apply to new threads only");
+            return err(StatusCode::CONFLICT, "the thread exists with another tool list; tools apply to new threads only (PUT /threads/{id}/tools changes an existing one)");
         }
     }
     let id = config::id();
@@ -303,7 +317,9 @@ async fn thread(State(app): Shared, headers: HeaderMap, Path(id): Path<String>) 
         Ok(Some(m)) => {
             let live_tokens = app.engine.view(&id).map(|v| engine::tokens(&v)).unwrap_or(0);
             let compaction = m.compactions.last().map(|c| json!({"from": c.from, "at_ms": c.at_ms, "summarized": c.summarized, "focus": c.focus, "truncated": c.truncated, "tokens_before": c.tokens_before, "count": m.compactions.len()}));
-            Json(json!({"thread": id, "created_ms": m.created_ms, "updated_ms": m.updated_ms, "node": m.node, "messages": m.messages, "bytes": m.bytes, "live_tokens": live_tokens, "prompt_tokens": m.prompt_tokens, "prompt_est": m.prompt_est, "window": json!({"from": m.window_from, "cuts": m.window_cuts}), "instructions": m.instructions, "paging": json!({"before": m.paged_before, "pinned": m.pinned.len()}), "pending": m.pending, "last": m.last, "closed": m.closed, "expert": m.expert, "compaction": compaction, "metadata": m.metadata})).into_response()
+            Json(json!({"thread": id, "created_ms": m.created_ms, "updated_ms": m.updated_ms, "node": m.node, "messages": m.messages, "bytes": m.bytes, "live_tokens": live_tokens, "prompt_tokens": m.prompt_tokens, "prompt_est": m.prompt_est, "window": json!({"from": m.window_from, "cuts": m.window_cuts}), "instructions": m.instructions, "paging": json!({"before": m.paged_before, "pinned": m.pinned.len()}), "pending": m.pending, "last": m.last, "closed": m.closed, "expert": m.expert, "tools": m.tools, "routine_of": m.routine_of, "last_person_ms": m.last_person_ms, "hops": m.hops,
+                       "duties": app.store.routines().unwrap_or_default().iter().filter(|r| r.owner == id).map(|r| crate::routines::view(r, &app.cfg)).collect::<Vec<_>>(),
+                       "compaction": compaction, "metadata": m.metadata})).into_response()
         }
         Ok(None) => err(StatusCode::NOT_FOUND, "no such thread"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -464,6 +480,119 @@ async fn experts_from_thread(State(app): Shared, headers: HeaderMap, Path(id): P
 }
 
 /// Stop the thread's running slice now: nothing it was doing is committed and its events run again.
+#[derive(Deserialize)]
+struct OwnerQuery {
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+/// Every routine, or one owner's: what Beekeeper and the phone read (the store is the only copy).
+async fn routines_list(State(app): Shared, headers: HeaderMap, Query(q): Query<OwnerQuery>) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    match app.store.routines() {
+        Ok(rs) => Json(json!(rs.iter().filter(|r| q.owner.as_deref().is_none_or(|o| o == r.owner)).map(|r| crate::routines::view(r, &app.cfg)).collect::<Vec<_>>())).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// A new routine: {owner, name, prompt, every_s | at (+days, timezone) | idle_s | signal (+cooldown_s) | trigger, run?}.
+async fn routines_add(State(app): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    let Ok(args) = serde_json::from_slice::<Value>(&body) else { return err(StatusCode::BAD_REQUEST, "body must be JSON") };
+    let Some(owner) = args.get("owner").and_then(|o| o.as_str()) else { return err(StatusCode::BAD_REQUEST, "owner is required") };
+    match crate::routines::new_routine(&app.store, &app.cfg, owner, &args, "api") {
+        Ok(r) => Json(crate::routines::view(&r, &app.cfg)).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+async fn routine_get(State(app): Shared, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    match app.store.routine(&id) {
+        Ok(Some(r)) => Json(crate::routines::view(&r, &app.cfg)).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such routine"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Change a routine: prompt, a trigger, run, enabled, owner (reassign).
+async fn routine_edit(State(app): Shared, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    let Ok(args) = serde_json::from_slice::<Value>(&body) else { return err(StatusCode::BAD_REQUEST, "body must be JSON") };
+    match crate::routines::edit(&app.store, &app.cfg, &id, &args, true) {
+        Ok(Some(r)) => Json(crate::routines::view(&r, &app.cfg)).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such routine"),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+async fn routine_delete(State(app): Shared, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    match app.store.delete_routine(&id) {
+        Ok(true) => Json(json!({"id": id, "deleted": true})).into_response(),
+        Ok(false) => err(StatusCode::NOT_FOUND, "no such routine"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Fire at the next tick whatever the trigger says (still subject to the overlap and max_per_hour rules).
+async fn routine_fire(State(app): Shared, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    let mut off = None;
+    match app.store.update_routine(&id, |r| { if r.enabled { r.fire_now = true } else { off = Some(r.paused_reason.clone().unwrap_or_else(|| "by its owner".into())) } Ok(()) }) {
+        Ok(Some(_)) if off.is_some() => err(StatusCode::CONFLICT, &format!("the routine is disabled ({}); nothing was armed", off.unwrap_or_default())),
+        Ok(Some(_)) => Json(json!({"id": id, "fire": "at the next tick"})).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such routine"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// A signal from a pod script or the operator: {text?}. Every enabled routine listening for it fires at the next
+/// tick, or once when its cooldown ends.
+async fn signal(State(app): Shared, headers: HeaderMap, Path(name): Path<String>, body: Bytes) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    if !crate::routines::name_ok(&name) { return err(StatusCode::BAD_REQUEST, "a signal name is 1-40 of [a-z0-9-]"); }
+    let text = if body.is_empty() { None } else {
+        match serde_json::from_slice::<Value>(&body) { Ok(v) => v.get("text").and_then(|t| t.as_str()).map(str::to_owned), Err(_) => return err(StatusCode::BAD_REQUEST, "body must be JSON {text?}") }
+    };
+    match app.store.signal(&name, text.as_deref(), now_ms()) {
+        Ok(hits) => Json(json!({"signal": name, "routines": hits.iter().map(|(id, due)| json!({"id": id, "fires_in_s": due.saturating_sub(now_ms()) / 1000})).collect::<Vec<_>>()})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetTools {
+    /// The new list; null = every tool but the opt-in ones (what a thread made without a list has).
+    tools: Option<Vec<String>>,
+}
+
+/// Give an existing thread another tool list (an agent made before a tool existed gets it here). Refused while a
+/// slice of it runs. The thread's next turn re-reads its whole prompt, since the tool list is part of it, and any
+/// parked copy of its cached state is dropped; a thread born from an expert leaves that expert's frozen state.
+async fn set_tools(State(app): Shared, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
+    if let Err(r) = operator(&app, &headers) { return *r; }
+    let req: SetTools = match serde_json::from_slice(&body) { Ok(r) => r, Err(_) => return err(StatusCode::BAD_REQUEST, "body must be JSON {\"tools\": [names] or null}") };
+    if let Some(tools) = &req.tools {
+        if tools.len() > 256 || tools.iter().any(|t| t.is_empty() || t.len() > 64) {
+            return err(StatusCode::BAD_REQUEST, "tools must be up to 256 names of 1-64 characters");
+        }
+    }
+    let meta = match app.store.thread(&id) { Ok(Some(m)) => m, Ok(None) => return err(StatusCode::NOT_FOUND, "no such thread"), Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    if meta.goldfish_of.is_some() { return err(StatusCode::CONFLICT, "a goldfish keeps the tools it was born with"); }
+    if app.queue.is_inflight(&id) { return err(StatusCode::CONFLICT, "a slice of this thread is running; try again when it has committed"); }
+    if meta.tools == req.tools { return Json(json!({"thread": id, "tools": req.tools, "changed": false})).into_response(); }
+    match app.store.set_tools(&id, req.tools.clone()) {
+        Ok(true) => {}
+        Ok(false) => return err(StatusCode::NOT_FOUND, "no such thread"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+    if let Some(p) = &app.engine.parking { p.forget(&id); }
+    tracing::info!("{id}: tool list changed by the operator ({} names)", req.tools.as_ref().map_or("all".into(), |t| t.len().to_string()));
+    Json(json!({"thread": id, "tools": req.tools, "changed": true,
+                "note": "the next turn re-reads the whole prompt (the tool list is part of it); a parked copy of its state was dropped"})).into_response()
+}
+
 async fn cancel_thread(State(app): Shared, headers: HeaderMap, Path(id): Path<String>) -> Response {
     if let Err(r) = operator(&app, &headers) { return *r; }
     Json(json!({"thread": id, "cancelled": app.queue.cancel(&id)})).into_response()

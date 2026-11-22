@@ -206,6 +206,11 @@ pub fn handle(i: usize, m: &Value, calls: &HashMap<String, (String, String)>) ->
 const NOTICE_MSG_CHARS: usize = 300;
 const NOTICE_CHARS: usize = 6000;
 
+/// A user-role message FreeFitty wrote itself, by its fixed opening.
+pub fn is_synthetic(text: &str) -> bool {
+    ["[Duty ", "[Hand-off from ", "[FreeFitty]"].iter().any(|p| text.starts_with(p))
+}
+
 /// The `[Paged.]` notice: what left the view between `low` (where the stored view begins: 0 or the last
 /// refocus) and `from`, with the user messages among it copied in short, and how to get any of it back.
 pub fn notice(history: &[Value], low: usize, from: usize) -> String {
@@ -219,6 +224,8 @@ pub fn notice(history: &[Value], low: usize, from: usize) -> String {
     let mut skipped = 0usize;
     for (k, m) in gone.iter().enumerate() {
         if role(m) != "user" { continue; }
+        // what FreeFitty said in the user role (a duty firing, a hand-off, an alert) would crowd out the person's words
+        if is_synthetic(&text_of(m)) { continue; }
         let text: String = text_of(m).chars().take(NOTICE_MSG_CHARS).collect();
         let line = format!(" #{}: {:?}", low + k, text.trim());
         if used + line.len() > NOTICE_CHARS { skipped += 1; continue; }
@@ -404,6 +411,19 @@ mod tests {
         assert_eq!(w[..4], v[..]);
     }
     use super::*;
+
+    #[test]
+    fn freefittys_own_user_messages_stay_out_of_the_notice() {
+        let h = vec![
+            serde_json::json!({"role": "user", "content": "the person's words"}),
+            serde_json::json!({"role": "user", "content": "[Duty check fired at 2026-11-22 08:00 PST] look"}),
+            serde_json::json!({"role": "user", "content": "[Hand-off from agent-a] please look"}),
+            serde_json::json!({"role": "user", "content": "[FreeFitty] Duty check paused"}),
+            serde_json::json!({"role": "assistant", "content": "ok"}),
+        ];
+        let n = notice(&h, 0, 5);
+        assert!(n.contains("the person's words") && !n.contains("[Duty") && !n.contains("Hand-off") && !n.contains("paused"), "{n}");
+    }
 
     fn user(t: &str) -> Value { json!({"role": "user", "content": t}) }
     fn asst(t: &str) -> Value { json!({"role": "assistant", "content": t}) }

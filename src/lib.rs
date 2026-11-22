@@ -17,9 +17,11 @@ pub mod metrics;
 pub mod ondemand;
 pub mod queue;
 pub mod rap;
+pub mod routines;
 pub mod router;
 pub mod store;
 pub mod window;
+pub mod workspace;
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -85,9 +87,15 @@ pub async fn start(cfg: config::Config) -> Result<Running> {
     // the dispatcher's failures become events; the queue is built after it, so it reaches the queue through a slot
     let queue_slot: Arc<std::sync::OnceLock<std::sync::Weak<queue::Queue>>> = Arc::new(std::sync::OnceLock::new());
     let slot = queue_slot.clone();
-    let dispatcher = rap::Dispatcher::start(store.clone(), Box::new(move |ev| {
-        if let Some(q) = slot.get().and_then(|w| w.upgrade()) {
-            if let Err(e) = q.push(ev) { tracing::error!("dispatcher: could not queue a failure: {e:#}"); }
+    let workspace = workspace::Workspace::from_cfg(&cfg).map(Arc::new);
+    let dispatcher = rap::Dispatcher::start(store.clone(), cfg.clone(), workspace, Box::new(move |ev| {
+        match slot.get().and_then(|w| w.upgrade()) {
+            Some(q) => match q.push(ev) {
+                Ok(queue::Pushed::Deleted) => rap::Delivered::Gone,
+                Ok(_) => rap::Delivered::Stored,
+                Err(e) => { tracing::error!("dispatcher: could not queue a result: {e:#}"); rap::Delivered::Later }
+            },
+            None => rap::Delivered::Later,   // the queue is not up yet: the invocation stays and is tried again
         }
     }), &mut tasks);
     let d = dispatcher.clone();
@@ -101,6 +109,20 @@ pub async fn start(cfg: config::Config) -> Result<Running> {
             if let Err(e) = q.push(ev) { tracing::error!("could not queue an event: {e:#}"); }
         }
     }));
+
+    // routines: fire what is due once a second; sweep closed runs once a minute
+    {
+        let (store2, cfg2, q) = (store.clone(), cfg.clone(), queue.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut n: u64 = 0;
+            loop {
+                if q.is_stopping() { return; }
+                routines::tick(&store2, &cfg2, &*q, n.is_multiple_of(60));
+                n += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }));
+    }
 
     let app = api::App::new(cfg.clone(), store.clone(), queue.clone(), router.clone(), tools.clone(), replies, engine.clone(), experts.clone());
 

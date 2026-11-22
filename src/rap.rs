@@ -71,7 +71,8 @@ pub fn scope_defs(defs: Vec<Value>, allow: Option<&[String]>, optin: &[Value]) -
 
 /// A goldfish's tool list: what it was granted, less what only an elephant may call.
 pub fn goldfish_tools(granted: &[String]) -> Vec<String> {
-    granted.iter().filter(|t| !ELEPHANT_ONLY.contains(&t.as_str())).cloned().collect()
+    // nor hand_off and routine: a goldfish answers once and is gone, so it neither hands work on nor owns duties
+    granted.iter().filter(|t| !ELEPHANT_ONLY.contains(&t.as_str()) && t.as_str() != crate::routines::HAND_OFF && t.as_str() != crate::routines::TOOL).cloned().collect()
 }
 
 /// The built-in tools; `refocus` only with compaction on, `recall` only with the window on.
@@ -140,13 +141,23 @@ impl Tools {
         self.by_name.get(name)
     }
 
+    /// Tools FreeFitty runs itself after the commit (the dispatcher answers `endpoint` in-process): opt-in, so only a
+    /// thread whose list names them sees them.
+    pub fn add_local(&mut self, endpoint: &str, defs: Vec<Value>) {
+        for def in defs {
+            let name = def.pointer("/function/name").and_then(|n| n.as_str()).unwrap_or("").to_owned();
+            self.optin_defs.push(def.clone());
+            self.by_name.insert(name.clone(), Tool { name, endpoint: endpoint.to_owned(), def });
+        }
+    }
+
     fn from_manifests(manifests: &[(String, Value, bool)]) -> Result<Tools> {
         let mut t = Tools::default();
         for (url, m, optin) in manifests {
             let endpoint = m.get("endpoint").and_then(|e| e.as_str()).with_context(|| format!("{url}: manifest has no endpoint"))?.to_owned();
             for tool in m.get("tools").and_then(|t| t.as_array()).into_iter().flatten() {
                 let name = tool.get("name").and_then(|n| n.as_str()).with_context(|| format!("{url}: a tool has no name"))?.to_owned();
-                if PLAIN.contains(&name.as_str()) || ELEPHANT_ONLY.contains(&name.as_str()) {
+                if PLAIN.contains(&name.as_str()) || ELEPHANT_ONLY.contains(&name.as_str()) || crate::workspace::is_name(&name) || name == crate::routines::TOOL || name == crate::routines::HAND_OFF {
                     // one server shadowing a built-in must not take every other tool down with it
                     tracing::warn!("{url}: tool {name:?} is a built-in name; that tool is left out");
                     continue;
@@ -191,7 +202,12 @@ pub async fn load_tools(cfg: &Config, store: &Store, client: &reqwest::Client) -
             }
         }
     }
-    let t = Tools::from_manifests(&manifests)?;
+    let mut t = Tools::from_manifests(&manifests)?;
+    if cfg.workspace_dir.is_some() {
+        t.add_local(crate::workspace::ENDPOINT, crate::workspace::defs());
+    }
+    t.add_local(crate::routines::ENDPOINT, crate::routines::defs());
+    t.add_local(crate::routines::HAND_OFF_ENDPOINT, crate::routines::hand_off_defs());
     tracing::info!("tools: {} from {} server(s), {} opt-in", t.defs.len(), manifests.len(), t.optin_defs.len());
     Ok(t)
 }
@@ -227,30 +243,76 @@ impl ToolBox {
 /// Posts committed invocations to their tool servers until acknowledged. On start it resumes those a
 /// crashed daemon left behind: a tool server sees the same call id again and treats it as it must (pod-hands
 /// names its unit after the call id, so a repeat is refused there and the first run's result still arrives).
+/// What became of a result the dispatcher queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    /// Stored (or already there: a duplicate).
+    Stored,
+    /// Its thread is gone or closed and the event was dropped: final, nothing to retry.
+    Gone,
+    /// Not stored yet (the queue not up at start, a store error): keep the invocation and try again.
+    Later,
+}
+
 pub struct Dispatcher {
     store: Arc<Store>,
     client: reqwest::Client,
     notify: Notify,
-    on_result: Box<dyn Fn(Event) + Send + Sync>,
+    /// Wakes the local worker (calls FreeFitty answers itself), which runs apart from the HTTP posts so a slow tool
+    /// server never holds a workspace result.
+    notify_local: Notify,
+    /// Queues a result; true once it is stored (queued, or a duplicate or for a deleted thread, which are final).
+    /// False while it could not be (the queue not up yet at start): the invocation stays and is tried again.
+    on_result: Box<dyn Fn(Event) -> Delivered + Send + Sync>,
+    /// Runs the calls whose endpoint is `workspace::ENDPOINT`; None = no workspace configured.
+    workspace: Option<Arc<crate::workspace::Workspace>>,
+    cfg: Config,
 }
 
 const GIVE_UP_AFTER: u32 = 12; // ~ 6 minutes of retries at 30 s
 
 impl Dispatcher {
-    pub fn start(store: Arc<Store>, on_result: Box<dyn Fn(Event) + Send + Sync>, tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> Arc<Dispatcher> {
-        let d = Arc::new(Dispatcher {
+    pub fn start(store: Arc<Store>, cfg: Config, workspace: Option<Arc<crate::workspace::Workspace>>, on_result: Box<dyn Fn(Event) -> Delivered + Send + Sync>, tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> Arc<Dispatcher> {
+        let d = Self::new(store, cfg, workspace, on_result);
+        let me = d.clone();
+        tasks.push(tokio::spawn(async move { me.run().await }));
+        let me = d.clone();
+        tasks.push(tokio::spawn(async move { me.run_locals().await }));
+        d
+    }
+
+    fn new(store: Arc<Store>, cfg: Config, workspace: Option<Arc<crate::workspace::Workspace>>, on_result: Box<dyn Fn(Event) -> Delivered + Send + Sync>) -> Arc<Dispatcher> {
+        Arc::new(Dispatcher {
             store,
             client: reqwest::Client::builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(5)).build().expect("client"),
             notify: Notify::new(),
+            notify_local: Notify::new(),
             on_result,
-        });
-        let me = d.clone();
-        tasks.push(tokio::spawn(async move { me.run().await }));
-        d
+            workspace,
+            cfg,
+        })
     }
 
     pub fn kick(&self) {
         self.notify.notify_one();
+        self.notify_local.notify_one();
+    }
+
+    /// The local worker: every call FreeFitty answers itself, in commit order, each run once its result is stored.
+    async fn run_locals(&self) {
+        let mut held_for = 0u32;
+        loop {
+            let pending = self.store.invocations().unwrap_or_else(|e| { tracing::error!("dispatcher: {e}"); Vec::new() });
+            let mut held = false;
+            for inv in pending.into_iter().filter(|i| i.endpoint.starts_with("local:")) {
+                if !self.run_local(inv).await { held = true; break; }
+            }
+            // a result that could not be stored yet (start-up) is tried again soon, then less often (0.5 s doubling to
+            // 30 s) if the store keeps refusing; otherwise wait for a kick
+            held_for = if held { held_for + 1 } else { 0 };
+            let wait = if held { Duration::from_millis((500u64 << held_for.min(6)).min(30_000)) } else { Duration::from_secs(30) };
+            let _ = tokio::time::timeout(wait, self.notify_local.notified()).await;
+        }
     }
 
     async fn run(&self) {
@@ -264,11 +326,59 @@ impl Dispatcher {
             };
             let now = crate::store::now_ms();
             for inv in pending {
+                if inv.endpoint.starts_with("local:") { continue; }   // the local worker's
                 if inv.next_ms > now { continue; }   // backing off after a failure; the 30 s tick returns to it
                 self.post(inv).await;
             }
             let _ = tokio::time::timeout(Duration::from_secs(30), self.notify.notified()).await;
         }
+    }
+
+    /// A call FreeFitty answers itself: run it, queue its result, then drop the invocation. A crash between the run
+    /// and the drop runs it again on start: every local operation is idempotent, and the result's event id is the
+    /// call's, so a second result is a duplicate and never a second turn. False (the invocation kept) when the
+    /// result could not be stored yet.
+    async fn run_local(&self, inv: Invocation) -> bool {
+        let name = inv.body.get("operation").and_then(|o| o.as_str()).unwrap_or("").to_owned();
+        let args = inv.body.get("arguments").cloned().unwrap_or(Value::Null);
+        let text = match (&self.workspace, inv.endpoint.as_str()) {
+            (Some(ws), crate::workspace::ENDPOINT) => {
+                let (ws, store, thread) = (ws.clone(), self.store.clone(), inv.thread.clone());
+                tokio::task::spawn_blocking(move || {
+                    let agent = crate::workspace::Workspace::agent_of(&store, &thread);
+                    ws.run(&agent, &name, &args)
+                }).await.unwrap_or_else(|e| format!("Error: the workspace call failed ({e})"))
+            }
+            (_, crate::routines::HAND_OFF_ENDPOINT) => {
+                let (store, cfg, thread, call) = (self.store.clone(), self.cfg.clone(), inv.thread.clone(), inv.call.clone());
+                let (target_ev, text) = tokio::task::spawn_blocking(move || crate::routines::hand_off(&store, &cfg, &thread, &call, &args))
+                    .await.unwrap_or_else(|e| (None, format!("Error: the hand-off failed ({e})")));
+                // the target's message first: a crash before the sender's result repeats it, and its id dedups it
+                match target_ev.map(|ev| { let t = ev.thread.clone(); ((self.on_result)(ev), t) }) {
+                    Some((Delivered::Later, _)) => return false,
+                    // deleted or closed between the check and the store (the store refuses either in its transaction)
+                    Some((Delivered::Gone, t)) => format!("Error: {t} was deleted or closed before the message reached it; nothing was delivered"),
+                    _ => text,
+                }
+            }
+            (_, crate::routines::ENDPOINT) => {
+                let (store, cfg, thread) = (self.store.clone(), self.cfg.clone(), inv.thread.clone());
+                tokio::task::spawn_blocking(move || crate::routines::run_tool(&store, &cfg, &thread, &args))
+                    .await.unwrap_or_else(|e| format!("Error: the routine call failed ({e})"))
+            }
+            _ => format!("Error: {name} is not available here (no workspace_dir is configured)"),
+        };
+        let stored = Delivered::Later != (self.on_result)(Event {
+            id: format!("local-{}", inv.call),
+            thread: inv.thread.clone(),
+            due_ms: 0,
+            created_ms: 0,
+            attempts: 0,
+            kind: EventKind::ToolResult { call: inv.call.clone(), provider_call_id: inv.body.get("call_id").and_then(|v| v.as_str()).map(str::to_owned), text, images: vec![] },
+        });
+        if !stored { return false; }
+        if let Err(e) = self.store.invocation_done(&inv.call) { tracing::error!("dispatcher: {e}"); }
+        true
     }
 
     async fn post(&self, inv: Invocation) {
@@ -282,8 +392,7 @@ impl Dispatcher {
                 let attempts = inv.attempts + 1;
                 if attempts >= GIVE_UP_AFTER || matches!(&other_status(&why), Some(s) if (400..500).contains(s) && *s != 429) {
                     tracing::warn!("invocation {} to {}: giving up after {attempts} attempts ({why})", inv.call, inv.endpoint);
-                    let _ = self.store.invocation_done(&inv.call);
-                    (self.on_result)(Event {
+                    let stored = Delivered::Later != (self.on_result)(Event {
                         id: format!("fail-{}", inv.call),
                         thread: inv.thread.clone(),
                         due_ms: 0,
@@ -296,6 +405,7 @@ impl Dispatcher {
                             images: vec![],
                         },
                     });
+                    if stored { let _ = self.store.invocation_done(&inv.call); }
                 } else {
                     // 30 s, 60 s, 120 s ... up to 10 min between attempts, so a kick from every commit does not burn them
                     let wait_ms = (30_000u64 << (attempts - 1).min(5)).min(600_000);
@@ -401,6 +511,44 @@ pub fn short_hash(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_goldfish_never_gets_hand_off_or_routine() {
+        let g = goldfish_tools(&["echo".into(), "hand_off".into(), "routine".into(), "goldfish".into()]);
+        assert_eq!(g, vec!["echo".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_local_call_is_kept_until_its_result_is_stored_and_a_repeat_yields_the_same_result() {
+        // the crash window: the file operation ran but its result could not be stored (the queue not up yet)
+        let d = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&d.path().join("data"), false).unwrap());
+        let mut cfg = Config::default();
+        cfg.data_dir = d.path().join("data");
+        cfg.workspace_dir = Some(d.path().join("ws"));
+        cfg.workspace_min_free_gib = 0;
+        let ws = crate::workspace::Workspace::from_cfg(&cfg).map(Arc::new);
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen: Arc<std::sync::Mutex<Vec<Event>>> = Default::default();
+        let (u, sn) = (up.clone(), seen.clone());
+        let disp = Dispatcher::new(store.clone(), cfg.clone(), ws, Box::new(move |ev| { sn.lock().unwrap().push(ev); if u.load(std::sync::atomic::Ordering::Relaxed) { Delivered::Stored } else { Delivered::Later } }));
+        let inv = Invocation { call: "c-1".into(), thread: "agent".into(), endpoint: crate::workspace::ENDPOINT.into(),
+                               body: invocation("agent", "c-1", Some("p1"), crate::workspace::WRITE, json!({"path": "my/n.txt", "text": "one", "if_match": "none"}), "x"),
+                               attempts: 0, created_ms: 0, next_ms: 0 };
+        let c = crate::store::Commit { thread: "agent", meta: Default::default(), messages: vec![], done: vec![], done_ids: vec![], replies: vec![], events: vec![], invocations: vec![inv.clone()], new_threads: vec![], run_done: None };
+        store.commit(c).unwrap();
+        assert!(!disp.run_local(inv.clone()).await, "not stored: kept");
+        assert_eq!(store.invocations().unwrap().len(), 1, "the invocation stays for the next pass");
+        assert_eq!(std::fs::read_to_string(d.path().join("ws/threads/agent/n.txt")).unwrap(), "one");
+        up.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(disp.run_local(inv).await);
+        assert!(store.invocations().unwrap().is_empty());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].id, seen[1].id, "the same event id both times: the queue keeps one");
+        let text = |e: &Event| match &e.kind { EventKind::ToolResult { text, .. } => text.clone(), _ => String::new() };
+        assert!(text(&seen[0]).starts_with("Wrote") && text(&seen[1]).starts_with("Wrote"), "the repeat finds its own write done, not a conflict: {}", text(&seen[1]));
+    }
 
     #[test]
     fn a_result_keeps_inline_images_only() {

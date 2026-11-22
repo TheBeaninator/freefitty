@@ -86,7 +86,9 @@ impl Queue {
         let seam = self.after_store_push.lock().unwrap().clone();
         if let Some(f) = seam { f(&ev); }
         // a person talking to a live-matching thread (live_threads): its slot is held from now, before its slice starts
-        if matches!(ev.kind, crate::store::EventKind::User { .. } | crate::store::EventKind::Subscription { .. }) { self.engine.touch_live(&ev.thread); }
+        // (FreeFitty's own messages, a hand-off or an alert, are not a person talking)
+        let synthetic = matches!(&ev.kind, crate::store::EventKind::User { metadata, .. } if metadata.get("synthetic").is_some());
+        if !synthetic && matches!(ev.kind, crate::store::EventKind::User { .. } | crate::store::EventKind::Subscription { .. }) { self.engine.touch_live(&ev.thread); }
         self.events.lock().unwrap().insert(seq, ev);
         self.notify.notify_one();
         Ok(Pushed::Queued(seq))
@@ -266,6 +268,8 @@ impl Queue {
                             tracing::error!("{thread}: {} event(s) dead-lettered after {} attempts", dead.len(), self.engine.cfg.max_attempts);
                             let _ = self.store.push_reply(&thread, &format!("Error: this turn failed {} times and was set aside ({why}). `freefitty dlq redrive` runs it again.", self.engine.cfg.max_attempts), reply_to.as_deref(), "error");
                             if let Some(ev) = self.engine.goldfish_failed(&thread, &why) { let _ = self.push(ev); }
+                            self.engine.routine_run_failed(&thread, &format!("the run failed {} times ({why})", self.engine.cfg.max_attempts));
+                            self.reload_new();   // an alert the failure raised
                             self.replies.notify_waiters();
                             let mut ev = self.events.lock().unwrap();
                             for s in &seqs { ev.remove(s); }
@@ -293,6 +297,8 @@ impl Queue {
                 self.engine.router.end_live(&thread);
                 let _ = self.store.push_reply(&thread, &format!("Error: {why}. The thread is closed; start a new one."), reply_to.as_deref(), "error");
                 if let Some(ev) = self.engine.goldfish_failed(&thread, &why) { let _ = self.push(ev); }
+                self.engine.routine_run_failed(&thread, &why);
+                self.reload_new();   // an alert the failure raised
                 self.replies.notify_waiters();
                 let mut ev = self.events.lock().unwrap();
                 for s in &seqs { ev.remove(s); }
@@ -320,5 +326,21 @@ impl Queue {
                 if seqs.contains(&s) { ev.insert(s, e); }
             }
         }
+    }
+}
+
+impl crate::routines::Runner for Queue {
+    fn reload(&self) {
+        self.reload_new();
+        self.notify.notify_one();
+    }
+    fn is_inflight(&self, thread: &str) -> bool {
+        Queue::is_inflight(self, thread)
+    }
+    fn cancel(&self, thread: &str) -> bool {
+        Queue::cancel(self, thread)
+    }
+    fn forget(&self, thread: &str) {
+        self.forget_thread(thread)
     }
 }

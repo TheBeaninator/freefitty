@@ -81,7 +81,7 @@ async fn completions(State(m): State<Arc<FakeModel>>, Json(body): Json<Value>) -
             return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": message}], "usage": {"prompt_tokens": 1}})));
         }
     }
-    if last["role"] == "user" && content.starts_with("slow") {
+    if last["role"] == "user" && (content.starts_with("slow") || content.ends_with("stall here")) {
         // a generation that takes its time: the operator cancels it
         tokio::time::sleep(Duration::from_secs(20)).await;
     }
@@ -157,6 +157,11 @@ async fn completions(State(m): State<Arc<FakeModel>>, Json(body): Json<Value>) -
     } else if content.starts_with("refocus") {
         let focus = content.strip_prefix("refocus ").unwrap_or("").to_owned();
         json!({"role": "assistant", "content": "ok, refocusing", "tool_calls": [{"id": "call_r", "type": "function", "function": {"name": "refocus", "arguments": json!({"focus": focus}).to_string()}}]})
+    } else if let Some(call) = content.strip_prefix("wscall ").or_else(|| content.rsplit("\n\n").next().and_then(|p| p.strip_prefix("wscall "))).filter(|_| last["role"] == "user") {
+        // (also as the last paragraph of a message FreeFitty framed: a hand-off, a duty firing)
+        // "wscall <tool> <arguments JSON>": one call of a workspace tool
+        let (name, args) = call.split_once(' ').unwrap_or((call, "{}"));
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("call_ws{}", msgs.len()), "type": "function", "function": {"name": name, "arguments": args}}]})
     } else if content.starts_with("bogus") {
         json!({"role": "assistant", "content": null, "tool_calls": [{"id": "call_3", "type": "function", "function": {"name": "no_such_tool", "arguments": "{}"}}]})
     } else if content.starts_with("nothing") {
@@ -1897,5 +1902,340 @@ async fn optin_tools_reach_only_threads_that_list_them() {
     assert!(!has(&listed, "goldfish"), "a listed thread sees the plain built-ins and its list only: {listed:?}");
     let again = api.post("/say", json!({"text": "optin again", "thread": "listed", "tools": ["other"]})).await;
     assert!(again["error"].as_str().is_some_and(|e| e.contains("another tool list")), "{again}");
+    r.shutdown().await;
+}
+
+
+const WS_TOOLS: [&str; 5] = ["echo", "workspace_read", "workspace_list", "workspace_write", "workspace_delete"];
+
+/// The text of the next reply on `t` that is not the tool-call line itself.
+async fn answer(api: &Api, t: &str) -> String {
+    for _ in 0..5 {
+        let out = api.output(t, 10).await.expect("a reply");
+        let text = out["text"].as_str().unwrap_or("").to_owned();
+        if !text.contains("[Tool Call:") { return text; }
+    }
+    panic!("no answer on {t}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_tools_run_after_the_commit_and_memory_survives_a_refocus() {
+    let mut h = harness().await;
+    let ws = h._dir.path().join("ws");
+    h.cfg.workspace_dir = Some(ws.clone());
+    h.cfg.workspace_min_free_gib = 0;
+    h.cfg.compaction = true;
+    h.cfg.compact_keep_messages = 2;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    let t = "agent-w";
+    let first = api.post("/say", json!({"text": "wscall workspace_write {\"path\": \"my/MEMORY.md\", \"text\": \"B is .51\", \"if_match\": \"none\"}", "thread": t, "tools": WS_TOOLS})).await;
+    assert_eq!(first["thread"], t, "{first}");
+    let a = answer(&api, t).await;
+    assert!(a.starts_with("done: Wrote my/MEMORY.md: 8 bytes"), "{a}");
+    assert_eq!(std::fs::read_to_string(ws.join("threads/agent-w/MEMORY.md")).unwrap(), "B is .51");
+    // read, write, read across turns: each result wakes the thread the usual way, nothing stalls
+    api.say("wscall workspace_read {\"path\": \"my/MEMORY.md\"}", Some(t)).await;
+    let a = answer(&api, t).await;
+    assert!(a.contains("[my/MEMORY.md: 8 bytes, version ") && a.ends_with("B is .51"), "{a}");
+    api.say("wscall workspace_write {\"path\": \"shared/notes/x.txt\", \"text\": \"for everyone\"}", Some(t)).await;
+    assert!(answer(&api, t).await.starts_with("done: Wrote shared/notes/x.txt"));
+    api.say("wscall workspace_list {\"path\": \"shared/notes\"}", Some(t)).await;
+    assert!(answer(&api, t).await.contains("x.txt  12 bytes"));
+    api.say("wscall workspace_write {\"path\": \"../../escape\", \"text\": \"x\"}", Some(t)).await;
+    let a = answer(&api, t).await;
+    assert!(a.starts_with("done: Error:") && a.contains("with no .."), "{a}");
+    assert!(!h._dir.path().join("escape").exists());
+    // a refocus shows the memory file inside its line, from a snapshot stored once
+    api.say("refocus memory", Some(t)).await;
+    let a = answer(&api, t).await;
+    assert!(a.starts_with("done: Refocused"), "{a}");
+    let bodies = h.model.bodies.lock().unwrap().clone();
+    let after = bodies.iter().rev().find(|b| b["messages"][1]["content"].as_str().is_some_and(|c| c.starts_with("[Refocus."))).expect("a request after the refocus");
+    let line = after["messages"][1]["content"].as_str().unwrap();
+    assert!(line.contains("[Your memory file my/MEMORY.md as of this refocus:]\nB is .51"), "{line}");
+    assert_eq!(after["messages"][2]["role"], "assistant", "the notes follow the line directly");
+    let th = api.get(&format!("/threads/{t}")).await;
+    assert_eq!(th["compaction"]["count"], 1, "{th}");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_thread_gets_the_workspace_by_put_and_others_stay_byte_identical() {
+    // the same conversation with and without a workspace configured: a thread with no list sends the same request
+    let mut plain_bodies = Vec::new();
+    for with_ws in [false, true] {
+        let mut h = harness().await;
+        if with_ws { h.cfg.workspace_dir = Some(h._dir.path().join("ws")); h.cfg.workspace_min_free_gib = 0; }
+        let r = freefitty::start(h.cfg.clone()).await.unwrap();
+        let api = Api::new(&r);
+        api.say("hello there", Some("plain")).await;
+        assert_eq!(api.output("plain", 10).await.unwrap()["text"], "hi: hello there");
+        let b = h.model.bodies.lock().unwrap().iter().find(|b| b.to_string().contains("hello there")).cloned().unwrap();
+        plain_bodies.push((b["messages"].clone(), b["tools"].clone()));
+        if with_ws {
+            let names: Vec<String> = b["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect();
+            assert!(!names.iter().any(|n| n.starts_with("workspace_")), "{names:?}");
+            // the operator gives the existing thread the tools
+            let c = reqwest::Client::new();
+            let put = |id: &str, body: Value| c.put(format!("{}/threads/{id}/tools", api.base)).bearer_auth(&api.token).json(&body).send();
+            let res: Value = put("plain", json!({"tools": WS_TOOLS})).await.unwrap().json().await.unwrap();
+            assert_eq!(res["changed"], true, "{res}");
+            let again: Value = put("plain", json!({"tools": WS_TOOLS})).await.unwrap().json().await.unwrap();
+            assert_eq!(again["changed"], false, "{again}");
+            assert_eq!(put("nobody", json!({"tools": WS_TOOLS})).await.unwrap().status().as_u16(), 404);
+            assert_eq!(put("plain", json!({"tools": "x"})).await.unwrap().status().as_u16(), 400);
+            api.say("wscall workspace_write {\"path\": \"my/a.txt\", \"text\": \"kept\"}", Some("plain")).await;
+            assert!(answer(&api, "plain").await.starts_with("done: Wrote my/a.txt"));
+            let th = api.get("/threads/plain").await;
+            assert!(th.to_string().contains("workspace_write"), "the list holds after slices committed: {th}");
+            // refused while a slice runs
+            api.say("slow one", Some("busy")).await;
+            let mut code = 0;
+            for _ in 0..100 {
+                code = put("busy", json!({"tools": WS_TOOLS})).await.unwrap().status().as_u16();
+                if code == 409 { break; }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            assert_eq!(code, 409, "a running slice blocks the change");
+            api.post("/threads/busy/cancel", json!({})).await;
+        }
+        r.shutdown().await;
+    }
+    assert_eq!(plain_bodies[0], plain_bodies[1], "a thread without the tools sends byte-identical requests");
+}
+
+
+async fn routine_until(api: &Api, id: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..150 {
+        let r = api.get(&format!("/routines/{id}")).await;
+        if ok(&r) { return r; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("routine {id}: {what} never happened: {}", api.get(&format!("/routines/{id}")).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_fires_a_fresh_run_that_answers_closes_and_leaves_the_owner_alone() {
+    let mut h = harness().await;
+    h.cfg.default_timezone = "America/Los_Angeles".into();
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    api.post("/say", json!({"text": "hello", "thread": "agent-r", "tools": ["echo", "routine"]})).await;
+    assert_eq!(api.output("agent-r", 10).await.unwrap()["text"], "hi: hello");
+    let owner_msgs = api.get("/threads/agent-r").await["messages"].as_u64().unwrap();
+    let person_at = api.get("/threads/agent-r").await["last_person_ms"].as_u64().unwrap();
+    assert!(person_at > 0, "a person spoke");
+    let add = api.post("/routines", json!({"owner": "agent-r", "name": "check", "prompt": "report status", "every_s": 300})).await;
+    let id = add["id"].as_str().unwrap_or_else(|| panic!("{add}")).to_owned();
+    assert!(add["next_due"].as_str().unwrap().ends_with("PST"), "{add}");
+    let bad = api.post("/routines", json!({"owner": "agent-r", "name": "check", "prompt": "x", "every_s": 300})).await;
+    assert!(bad["error"].as_str().unwrap().contains("already has"), "{bad}");
+    let bad = api.post("/routines", json!({"owner": "agent-r", "name": "fast", "prompt": "x", "every_s": 10})).await;
+    assert!(bad["error"].as_str().unwrap().contains("must be 300"), "{bad}");
+    api.post(&format!("/routines/{id}/fire"), json!({})).await;
+    let done = routine_until(&api, &id, "a run that answered", |r| r["last_result"].is_string() && r["running"].is_null()).await;
+    assert_eq!(done["fires"], 1);
+    let res = done["last_result"].as_str().unwrap();
+    assert!(res.starts_with("hi: [Duty check of agent-r, fired at ") && res.contains("PST") && res.ends_with("report status"), "{res}");
+    let run = api.get(&format!("/threads/agent-r.rt-check-{}-1", id.trim_start_matches("r-"))).await;
+    assert_eq!(run["closed"], "routine run done", "{run}");
+    assert_eq!(run["routine_of"]["owner"], "agent-r");
+    assert_eq!(run["tools"], json!(["echo", "hand_off"]), "the routine tool is not a run's; hand_off always is");
+    let owner = api.get("/threads/agent-r").await;
+    assert_eq!(owner["messages"].as_u64().unwrap(), owner_msgs, "a fresh run leaves the owner's conversation alone");
+    assert_eq!(owner["duties"][0]["name"], "check", "{owner}");
+    // the run's reply is not the owner's
+    assert!(api.output("agent-r", 0).await.is_none());
+    // fired again: a second run, numbered on
+    api.post(&format!("/routines/{id}/fire"), json!({})).await;
+    routine_until(&api, &id, "a second run", |r| r["fires"] == 2 && r["running"].is_null()).await;
+    assert_eq!(api.get(&format!("/threads/agent-r.rt-check-{}-2", id.trim_start_matches("r-"))).await["closed"], "routine run done");
+    // owner mode: the duty lands in the owner's conversation, and is not a person speaking
+    let own = api.post("/routines", json!({"owner": "agent-r", "name": "summary", "prompt": "summarize the day", "at": "08:00", "run": "owner"})).await;
+    let oid = own["id"].as_str().unwrap_or_else(|| panic!("{own}")).to_owned();
+    api.post(&format!("/routines/{oid}/fire"), json!({})).await;
+    let out = api.output("agent-r", 10).await.unwrap();
+    assert!(out["text"].as_str().unwrap().starts_with("hi: [Duty summary fired at ") && out["text"].as_str().unwrap().ends_with("summarize the day"), "{out}");
+    assert_eq!(api.get("/threads/agent-r").await["last_person_ms"].as_u64().unwrap(), person_at, "a firing is not a person");
+    // an edit keeps the schedule; fire on a disabled routine arms nothing; absurd periods are refused
+    let before = api.get(&format!("/routines/{id}")).await["next_due_ms"].as_u64().unwrap();
+    let c0 = reqwest::Client::new();
+    let patch = |body: Value| c0.patch(format!("{}/routines/{id}", api.base)).bearer_auth(&api.token).json(&body).send();
+    let edited: Value = patch(json!({"prompt": "report status briefly"})).await.unwrap().json().await.unwrap();
+    assert_eq!(edited["next_due_ms"].as_u64().unwrap(), before, "{edited}");
+    patch(json!({"enabled": false})).await.unwrap();
+    let f = c0.post(format!("{}/routines/{id}/fire", api.base)).bearer_auth(&api.token).send().await.unwrap();
+    assert_eq!(f.status().as_u16(), 409);
+    let back: Value = patch(json!({"enabled": true})).await.unwrap().json().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(api.get(&format!("/routines/{id}")).await["fires"], 2, "the refused fire armed nothing: {back}");
+    let huge = api.post("/routines", json!({"owner": "agent-r", "name": "huge", "prompt": "x", "every_s": u64::MAX / 100})).await;
+    assert!(huge["error"].as_str().unwrap().contains("a year"), "{huge}");
+    let typed = api.post("/routines", json!({"owner": "agent-r", "name": "typed", "prompt": "x", "every_s": "600"})).await;
+    assert!(typed["error"].as_str().unwrap().contains("whole number"), "{typed}");
+    // deleting the owner disables its routines
+    let c = reqwest::Client::new();
+    c.delete(format!("{}/threads/agent-r", api.base)).bearer_auth(&api.token).send().await.unwrap();
+    let after = api.get(&format!("/routines/{id}")).await;
+    assert_eq!((after["enabled"].as_bool(), after["paused_reason"].as_str()), (Some(false), Some("owner deleted")), "{after}");
+    let list = api.get("/routines?owner=agent-r").await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let health = api.get("/health").await;
+    assert_eq!(health["routines"]["paused"], 2, "{}", health["routines"]);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_run_is_stopped_at_its_limit_and_the_routine_fires_again() {
+    let mut h = harness().await;
+    h.cfg.routine_run_limit_s = 2;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    api.post("/say", json!({"text": "hello", "thread": "agent-s", "tools": ["echo", "routine"]})).await;
+    api.output("agent-s", 10).await.unwrap();
+    let add = api.post("/routines", json!({"owner": "agent-s", "name": "hang", "prompt": "stall here", "every_s": 300})).await;
+    let id = add["id"].as_str().unwrap_or_else(|| panic!("{add}")).to_owned();
+    api.post(&format!("/routines/{id}/fire"), json!({})).await;
+    routine_until(&api, &id, "a running run", |r| r["running"].is_object()).await;
+    // fired while it runs: skipped, not stacked
+    api.post(&format!("/routines/{id}/fire"), json!({})).await;
+    routine_until(&api, &id, "a skip", |r| r["skipped"] == 1).await;
+    let stopped = routine_until(&api, &id, "the limit", |r| r["running"].is_null() && r["last_error"].is_string()).await;
+    assert!(stopped["last_error"].as_str().unwrap().contains("passed its limit of 2 s"), "{stopped}");
+    let run = api.get(&format!("/threads/agent-s.rt-hang-{}-1", id.trim_start_matches("r-"))).await;
+    assert_eq!(run["closed"], "routine run stopped at its run limit", "{run}");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_manages_its_duties_with_the_routine_tool_and_keeps_them_across_a_refocus() {
+    let mut h = harness().await;
+    h.cfg.compaction = true;
+    h.cfg.default_timezone = "America/Los_Angeles".into();
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    let t = "agent-t";
+    api.post("/say", json!({"text": "wscall routine {\"action\": \"add\", \"name\": \"daily\", \"prompt\": \"check the lanes\", \"at\": \"08:00\", \"days\": \"mon,fri\"}", "thread": t, "tools": ["echo", "routine"]})).await;
+    let a = answer(&api, t).await;
+    assert!(a.starts_with("done: Added duty daily. It first fires ") && a.contains("08:0"), "{a}");
+    api.say("wscall routine {\"action\": \"list\"}", Some(t)).await;
+    let a = answer(&api, t).await;
+    assert!(a.contains("- daily (at 08:00 on mon,fri, fresh run; next "), "{a}");
+    api.say("wscall routine {\"action\": \"add\", \"name\": \"Bad Name\", \"prompt\": \"x\", \"every_s\": 600}", Some(t)).await;
+    assert!(answer(&api, t).await.contains("Error: a routine name is"));
+    api.say("wscall routine {\"action\": \"disable\", \"name\": \"daily\"}", Some(t)).await;
+    assert_eq!(answer(&api, t).await, "done: Disabled duty daily.");
+    api.say("refocus duties", Some(t)).await;
+    assert!(answer(&api, t).await.starts_with("done: Refocused"));
+    let bodies = h.model.bodies.lock().unwrap().clone();
+    let after = bodies.iter().rev().find(|b| b["messages"][1]["content"].as_str().is_some_and(|c| c.starts_with("[Refocus."))).expect("a request after the refocus");
+    let line = after["messages"][1]["content"].as_str().unwrap();
+    assert!(line.contains("[Your standing duties as of this refocus:]\n- daily (at 08:00 on mon,fri, fresh run; paused: disabled"), "{line}");
+    r.shutdown().await;
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_fires_once_now_and_once_after_its_cooldown_and_a_pause_alerts() {
+    let mut h = harness().await;
+    h.cfg.routine_max_per_hour = 3;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    api.post("/say", json!({"text": "hello", "thread": "agent-g", "tools": ["echo", "routine"]})).await;
+    api.output("agent-g", 10).await.unwrap();
+    let add = api.post("/routines", json!({"owner": "agent-g", "name": "on-dark", "prompt": "look at the node", "signal": "node-dark", "cooldown_s": 2, "run": "owner"})).await;
+    let id = add["id"].as_str().unwrap_or_else(|| panic!("{add}")).to_owned();
+    assert!(add["next_due"].is_null(), "a signal routine has no schedule: {add}");
+    let none = api.post("/signals/nobody-listens", json!({})).await;
+    assert_eq!(none["routines"], json!([]));
+    let s1 = api.post("/signals/node-dark", json!({"text": "F is dark"})).await;
+    assert_eq!(s1["routines"][0]["fires_in_s"], 0, "{s1}");
+    let out = api.output("agent-g", 10).await.unwrap();
+    let text = out["text"].as_str().unwrap().to_owned();
+    assert!(text.starts_with("hi: [Duty on-dark fired at ") && text.contains("[Signal: F is dark] look at the node"), "{text}");
+    // a burst within the cooldown: one more firing when it ends, carrying the newest text
+    for t in ["D is dark", "A is dark"] {
+        let s = api.post("/signals/node-dark", json!({"text": t})).await;
+        assert!(s["routines"][0]["fires_in_s"].as_u64().unwrap() <= 2, "{s}");
+    }
+    assert!(api.output("agent-g", 1).await.is_none(), "nothing during the cooldown");
+    let out = api.output("agent-g", 10).await.unwrap();
+    assert!(out["text"].as_str().unwrap().contains("[Signal: A is dark]"), "{out}");
+    assert!(api.output("agent-g", 3).await.is_none(), "the burst gave one trailing firing, not two");
+    assert_eq!(api.get(&format!("/routines/{id}")).await["fires"], 2);
+    // a third firing is allowed, a fourth in the hour pauses the duty and alerts
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    api.post("/signals/node-dark", json!({})).await;
+    api.output("agent-g", 10).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    api.post("/signals/node-dark", json!({})).await;
+    let paused = routine_until(&api, &id, "the pause", |r| r["enabled"] == false).await;
+    assert!(paused["paused_reason"].as_str().unwrap().contains("fired 3 times"), "{paused}");
+    let mut kinds = Vec::new();
+    for _ in 0..2 {
+        let o = api.output("agent-g", 10).await.unwrap();
+        kinds.push((o["metadata"]["kind"].as_str().unwrap_or("").to_owned(), o["text"].as_str().unwrap().to_owned()));
+    }
+    assert!(kinds.iter().any(|(k, t)| k == "alert" && t.starts_with("[FreeFitty] Duty on-dark paused: fired 3 times")), "{kinds:?}");
+    assert!(kinds.iter().any(|(_, t)| t.starts_with("hi: [FreeFitty] Duty on-dark paused")), "the owner was told too: {kinds:?}");
+    r.shutdown().await;
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hand_offs_reach_existing_threads_and_a_ping_pong_stops_at_the_hop_limit() {
+    let mut h = harness().await;
+    h.cfg.max_hops = 2;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    for t in ["agent-a", "agent-b"] {
+        api.post("/say", json!({"text": "hello", "thread": t, "tools": ["echo", "hand_off", "routine"]})).await;
+        api.output(t, 10).await.unwrap();
+    }
+    api.say("wscall hand_off {\"thread\": \"agent-b\", \"prompt\": \"look at rail three\"}", Some("agent-a")).await;
+    assert_eq!(answer(&api, "agent-a").await, "done: Handed off to agent-b.");
+    let got = api.output("agent-b", 10).await.unwrap();
+    assert_eq!(got["text"], "hi: [Hand-off from agent-a, hop 1]\n\nlook at rail three", "{got}");
+    assert_eq!(api.get("/threads/agent-b").await["hops"], 1);
+    // missing, self: refused, and nothing is made
+    api.say("wscall hand_off {\"thread\": \"agent-zz\", \"prompt\": \"x\"}", Some("agent-a")).await;
+    assert!(answer(&api, "agent-a").await.contains("no thread named \"agent-zz\""));
+    let c = reqwest::Client::new();
+    assert_eq!(c.get(format!("{}/threads/agent-zz", api.base)).bearer_auth(&api.token).send().await.unwrap().status().as_u16(), 404);
+    api.say("wscall hand_off {\"thread\": \"agent-a\", \"prompt\": \"x\"}", Some("agent-a")).await;
+    assert!(answer(&api, "agent-a").await.contains("that is you"));
+    // a ping-pong: a hands to b (hop 1), b hands back (hop 2), a's next would be hop 3, past the limit of 2
+    api.say("wscall hand_off {\"thread\": \"agent-b\", \"prompt\": \"wscall hand_off {\\\"thread\\\": \\\"agent-a\\\", \\\"prompt\\\": \\\"wscall hand_off {\\\\\\\"thread\\\\\\\": \\\\\\\"agent-b\\\\\\\", \\\\\\\"prompt\\\\\\\": \\\\\\\"again\\\\\\\"}\\\"}\"}", Some("agent-a")).await;
+    let mut a_texts = Vec::new();
+    for _ in 0..4 {
+        match api.output("agent-a", 5).await { Some(o) => a_texts.push(o["text"].as_str().unwrap().to_owned()), None => break }
+    }
+    assert!(a_texts.iter().any(|t| t.contains("hand-off number 3 in a chain with no person in it")), "{a_texts:#?}");
+    assert_eq!(api.get("/threads/agent-a").await["hops"], 2, "a's work came back at hop 2");
+    // a person speaking resets the chain
+    api.say("hello again", Some("agent-a")).await;
+    api.output("agent-a", 10).await.unwrap();
+    assert_eq!(api.get("/threads/agent-a").await["hops"], 0);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_run_hands_off_to_its_owner_when_it_finds_something() {
+    let h = harness().await;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    api.post("/say", json!({"text": "hello", "thread": "agent-h", "tools": ["echo", "routine"]})).await;
+    api.output("agent-h", 10).await.unwrap();
+    let add = api.post("/routines", json!({"owner": "agent-h", "name": "watch", "prompt": "wscall hand_off {\"thread\": \"agent-h\", \"prompt\": \"node F is dark\"}", "every_s": 3600})).await;
+    let id = add["id"].as_str().unwrap_or_else(|| panic!("{add}")).to_owned();
+    api.post(&format!("/routines/{id}/fire"), json!({})).await;
+    let got = api.output("agent-h", 10).await.unwrap();
+    let text = got["text"].as_str().unwrap();
+    assert!(text.starts_with(&format!("hi: [Hand-off from agent-h.rt-watch-{}-1, hop 2]", id.trim_start_matches("r-"))) && text.ends_with("node F is dark"), "{text}");
+    let done = routine_until(&api, &id, "the run's end", |r| r["running"].is_null() && r["last_result"].is_string()).await;
+    assert_eq!(done["last_result"], "done: Handed off to agent-h.", "{done}");
+    let run = api.get(&format!("/threads/agent-h.rt-watch-{}-1", id.trim_start_matches("r-"))).await;
+    assert_eq!(run["tools"], json!(["echo", "hand_off"]), "a run gets hand_off whatever its owner has");
     r.shutdown().await;
 }

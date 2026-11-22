@@ -228,6 +228,48 @@ pub struct Config {
     /// (`experts_dir` definitions, prompt files) are not checked.
     #[serde(default)]
     pub read_roots: Vec<PathBuf>,
+    /// The workspace (src/workspace.rs): files agents keep between turns, through the opt-in tools workspace_read,
+    /// workspace_list, workspace_write and workspace_delete. Unset: the tools do not exist. It must not be inside
+    /// FreeFitty's data, park or config directory.
+    #[serde(default)]
+    pub workspace_dir: Option<PathBuf>,
+    /// Per agent folder (`my/`): bytes, and entries (files and folders).
+    #[serde(default = "d_ws_agent_mib")]
+    pub workspace_agent_max_mib: u64,
+    #[serde(default = "d_ws_agent_files")]
+    pub workspace_agent_max_files: u64,
+    /// The whole workspace, every agent together.
+    #[serde(default = "d_ws_total_mib")]
+    pub workspace_total_max_mib: u64,
+    /// Files and folders in the whole workspace (`shared/` included).
+    #[serde(default = "d_ws_total_files")]
+    pub workspace_total_max_files: u64,
+    /// Every write that grows the workspace is refused while the disk holding `data_dir` has less than this free:
+    /// the store's commits need the room more (the pod's own /data floor is 40 GiB).
+    #[serde(default = "d_ws_min_free")]
+    pub workspace_min_free_gib: u64,
+    /// Routines (src/routines.rs): the zone a schedule's local times are read in when it names none.
+    #[serde(default = "d_tz")]
+    pub default_timezone: String,
+    /// Tools a routine's fresh run never gets, whatever its owner has (a run must not open subscriptions on a thread
+    /// that is about to close).
+    #[serde(default = "d_run_strip")]
+    pub run_strip_tools: Vec<String>,
+    /// Closed fresh runs kept per routine, newest first, for reading; older ones are deleted.
+    #[serde(default = "d_run_keep")]
+    pub run_keep: usize,
+    /// A new routine's run limit (a fresh run still going after it is stopped) and its firings per hour before it
+    /// pauses itself.
+    #[serde(default = "d_run_limit")]
+    pub routine_run_limit_s: u64,
+    #[serde(default = "d_max_per_hour")]
+    pub routine_max_per_hour: u32,
+    /// Hand-offs in a chain with no person's message in it before the next is refused (a loop between agents), and
+    /// hand-offs one thread may make per hour.
+    #[serde(default = "d_max_hops")]
+    pub max_hops: u64,
+    #[serde(default = "d_max_handoffs")]
+    pub max_handoffs_per_hour: u32,
     /// The file this config was loaded from (`Config::load`), so its directory stays closed to the model.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
@@ -264,6 +306,18 @@ fn d_scale() -> f64 { 1.3 }
 fn d_page_turns() -> u64 { 4 }
 fn d_page_min() -> u64 { 500 }
 fn d_page_batch() -> u64 { 32 }
+fn d_ws_agent_mib() -> u64 { 256 }
+fn d_ws_agent_files() -> u64 { 2000 }
+fn d_ws_total_mib() -> u64 { 4096 }
+fn d_ws_total_files() -> u64 { 50_000 }
+fn d_ws_min_free() -> u64 { 40 }
+fn d_tz() -> String { "UTC".into() }
+fn d_run_strip() -> Vec<String> { vec!["buzz_subscribe".into()] }
+fn d_run_keep() -> usize { 20 }
+fn d_run_limit() -> u64 { 900 }
+fn d_max_per_hour() -> u32 { 12 }
+fn d_max_hops() -> u64 { 6 }
+fn d_max_handoffs() -> u32 { 20 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -393,6 +447,28 @@ impl Config {
         }
         if !self.callback_base.is_empty() && !self.callback_base.starts_with("http") {
             bail!("callback_base must be a URL");
+        }
+        if self.default_timezone.parse::<chrono_tz::Tz>().is_err() { bail!("default_timezone {:?} is not an IANA zone name", self.default_timezone); }
+        if let Some(w) = &self.workspace_dir {
+            // compared as written and as resolved (the directory may not exist yet: its nearest existing ancestor)
+            let norm = |p: &Path| -> PathBuf {
+                let mut tail = Vec::new();
+                let mut cur = p.to_path_buf();
+                while !cur.exists() {
+                    match (cur.file_name().map(|n| n.to_owned()), cur.parent().map(Path::to_path_buf)) {
+                        (Some(n), Some(parent)) => { tail.push(n); cur = parent; }
+                        _ => break,
+                    }
+                }
+                let mut real = std::fs::canonicalize(&cur).unwrap_or(cur);
+                for n in tail.into_iter().rev() { real.push(n); }
+                real
+            };
+            let park = self.park_dir.clone().unwrap_or_else(|| self.data_dir.join("parked"));
+            let own = [Some(self.data_dir.clone()), Some(park), self.config_path.as_deref().and_then(|c| c.parent()).map(Path::to_path_buf)];
+            for o in own.into_iter().flatten() {
+                if norm(w).starts_with(norm(&o)) { bail!("workspace_dir {} is inside {}, one of FreeFitty's own directories", w.display(), o.display()); }
+            }
         }
         if self.compact_at_tokens > 0 {
             if !self.compaction { bail!("compact_at_tokens needs compaction = true"); }
