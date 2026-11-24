@@ -116,6 +116,11 @@ pub struct Config {
     /// goldfish's grant). Threads without a list keep exactly the tools above, so their cached prompts hold.
     #[serde(default)]
     pub optin_tool_servers: Vec<String>,
+    /// Bearer tokens for tool servers that ask for one, keyed by server base URL. The token goes on the manifest
+    /// read and on every invocation posted to an endpoint under that base. A value `file:<path>` is read from that
+    /// file at use, so the token stays out of this file and can be rotated without a restart.
+    #[serde(default)]
+    pub tool_server_tokens: std::collections::BTreeMap<String, String>,
     #[serde(default = "d_toolset_refresh")]
     pub toolset_refresh_s: u64,
     /// The address tool servers post results to. They append /rap/callback/<callback_token>.

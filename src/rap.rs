@@ -178,13 +178,42 @@ impl Tools {
     }
 }
 
+/// The bearer for a URL under a configured tool server (longest matching base wins); None when none is set.
+/// A `file:<path>` value is read now, trimmed.
+pub fn bearer_for(cfg: &Config, url: &str) -> Option<String> {
+    let (_, v) = cfg
+        .tool_server_tokens
+        .iter()
+        .filter(|(base, _)| {
+            let b = base.trim_end_matches('/');
+            url == b || url.starts_with(&format!("{b}/"))
+        })
+        .max_by_key(|(base, _)| base.trim_end_matches('/').len())?;
+    match v.strip_prefix("file:") {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(t) if !t.trim().is_empty() => Some(t.trim().to_owned()),
+            Ok(_) => { tracing::warn!("tool server token file {path} is empty"); None }
+            Err(e) => { tracing::warn!("tool server token file {path}: {e}"); None }
+        },
+        None => Some(v.clone()),
+    }
+}
+
+fn with_bearer(req: reqwest::RequestBuilder, cfg: &Config, url: &str) -> reqwest::RequestBuilder {
+    match bearer_for(cfg, url) {
+        Some(t) => req.bearer_auth(t),
+        None => req,
+    }
+}
+
 /// Read every server's manifest; a server that does not answer keeps the manifest last stored for it.
 pub async fn load_tools(cfg: &Config, store: &Store, client: &reqwest::Client) -> Result<Tools> {
     let mut manifests = Vec::new();
     let servers = cfg.tool_servers.iter().map(|u| (u, false)).chain(cfg.optin_tool_servers.iter().map(|u| (u, true)));
     for (url, optin) in servers {
         let base = url.trim_end_matches('/');
-        match client.get(format!("{base}/.well-known/rap-toolset")).send().await {
+        let manifest_url = format!("{base}/.well-known/rap-toolset");
+        match with_bearer(client.get(&manifest_url), cfg, &manifest_url).send().await {
             Ok(r) if r.status().is_success() => match r.json::<Value>().await {
                 Ok(m) => {
                     store.save_toolset(base, &m)?;
@@ -382,7 +411,7 @@ impl Dispatcher {
     }
 
     async fn post(&self, inv: Invocation) {
-        let r = self.client.post(&inv.endpoint).json(&inv.body).send().await;
+        let r = with_bearer(self.client.post(&inv.endpoint), &self.cfg, &inv.endpoint).json(&inv.body).send().await;
         match r {
             Ok(r) if r.status().is_success() => {
                 if let Err(e) = self.store.invocation_done(&inv.call) { tracing::error!("dispatcher: {e}"); }
@@ -510,6 +539,24 @@ pub fn short_hash(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bearer_for_picks_the_longest_base_and_reads_token_files() {
+        let dir = std::env::temp_dir().join(format!("ff-bearer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rap.token"), "from-file\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.tool_server_tokens.insert("http://127.0.0.1:7171".into(), "plain".into());
+        cfg.tool_server_tokens.insert("http://127.0.0.1:7171/scoped/".into(), format!("file:{}", dir.join("rap.token").display()));
+        assert_eq!(bearer_for(&cfg, "http://127.0.0.1:7171/invoke").as_deref(), Some("plain"));
+        assert_eq!(bearer_for(&cfg, "http://127.0.0.1:7171/.well-known/rap-toolset").as_deref(), Some("plain"));
+        assert_eq!(bearer_for(&cfg, "http://127.0.0.1:7171/scoped/invoke").as_deref(), Some("from-file"));
+        // another port that only shares a prefix gets nothing
+        assert_eq!(bearer_for(&cfg, "http://127.0.0.1:71710/invoke"), None);
+        assert_eq!(bearer_for(&cfg, "http://other:7171/invoke"), None);
+        cfg.tool_server_tokens.insert("http://127.0.0.1:7171".into(), format!("file:{}", dir.join("missing").display()));
+        assert_eq!(bearer_for(&cfg, "http://127.0.0.1:7171/invoke"), None);
+    }
+
     use super::*;
 
     #[test]

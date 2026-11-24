@@ -152,6 +152,7 @@ below explain each one; this is the list, with defaults.
 | `grant_cmd`, `grant_check_s` | none, 5 | the command that says a node is held, and how often it runs |
 | `tool_servers`, `toolset_refresh_s` | none, 300 | RAP servers and how often their manifests are read |
 | `optin_tool_servers` | none | RAP servers whose tools only a thread with a tool list naming them sees (an expert's list, a goldfish's grant); threads without a list keep exactly the `tool_servers` tools |
+| `tool_server_tokens` | none | bearer per tool server, keyed by its base URL: sent on the manifest read and on every invocation to an endpoint under that base. `file:<path>` reads the token from a file at use (rotation without a restart). buzz-rap requires one |
 | `callback_base` | `http://<listen>` | the URL tool servers call back |
 | `operator_token`, `callback_token` | written by `init` | 16+ URL-safe characters each, different |
 | `max_output_tokens` | 16384 | a turn's output cap |
