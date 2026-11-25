@@ -97,7 +97,7 @@ async fn completions(State(m): State<Arc<FakeModel>>, Json(body): Json<Value>) -
     let shown: Vec<String> = last["content"].as_array().into_iter().flatten()
         .filter_map(|p| p.pointer("/image_url/url").and_then(|u| u.as_str()).map(str::to_owned)).collect();
     let gf_call = |expert: &str, q: &str| json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("call_g{}", msgs.len()), "type": "function", "function": {"name": "goldfish", "arguments": json!({"expert": expert, "question": q}).to_string()}}]});
-    let message = if goldfish && msgs.iter().any(|m| m["content"].as_str().is_some_and(|c| c.ends_with("loop forever"))) {
+    let message = if (goldfish && msgs.iter().any(|m| m["content"].as_str().is_some_and(|c| c.ends_with("loop forever")))) || msgs.iter().any(|m| m["content"] == "stuck") {
         // a model stuck on one call, whatever comes back
         json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("call_loop{}", msgs.len()), "type": "function", "function": {"name": "echo", "arguments": "{\"text\": \"again\"}"}}]})
     } else if goldfish && last["role"] == "user" {
@@ -1203,6 +1203,9 @@ async fn a_goldfish_of_a_model_expert_runs_only_on_nodes_serving_that_model() {
     // default node, whose node_meta does not say it takes the field, never sees it
     assert!(sf_bodies.iter().filter(|b| b["messages"][1]["content"].as_str().is_some_and(|c| c.contains("B is .51"))).all(|b| b["shared_messages"] == 3), "{:?}", sf_bodies.iter().map(|b| b["shared_messages"].clone()).collect::<Vec<_>>());
     assert!(main_bodies.iter().all(|b| b.get("shared_messages").is_none()), "no shared_messages on the default node");
+    // every dsv41 request carries reasoning_effort "low" (the node_meta default for that model); no other does
+    assert!(sf_bodies.iter().all(|b| b["reasoning_effort"] == "low"), "{:?}", sf_bodies.iter().map(|b| b["reasoning_effort"].clone()).collect::<Vec<_>>());
+    assert!(main_bodies.iter().all(|b| b.get("reasoning_effort").is_none()), "no reasoning_effort on the default node");
     assert!(main_bodies.iter().any(|b| b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().is_some_and(|c| c.starts_with("ask what is B"))), "the elephant ran on the default node");
     // the health view names what each node serves, and the StrixFold node's slots come from max_batch_size
     let health = api.get("/health").await;
@@ -1712,11 +1715,45 @@ async fn a_goldfish_stuck_on_one_call_is_ended_and_its_elephant_told() {
     api.say("ask loop forever", Some("el")).await;
     api.output("el", 10).await.unwrap();
     let out = api.output("el", 60).await.unwrap()["text"].as_str().unwrap().to_owned();
-    assert!(out.contains("the goldfish failed: it made the same call 21 times in a row"), "{out}");
-    assert_eq!(h.tools.invocations.load(Ordering::Relaxed), 20, "the 21st identical call was not run");
+    assert!(out.contains("the goldfish failed: it made the same call 20 times in a row"), "{out}");
+    assert_eq!(h.tools.invocations.load(Ordering::Relaxed), 19, "the 20th identical call was not run");
     let threads = api.get("/threads").await;
     let fish = threads.as_array().unwrap().iter().find(|t| t["thread"].as_str().unwrap().starts_with("el.gf-railhand-")).unwrap();
-    assert_eq!(fish["closed"], "repeated itself");
+    assert_eq!(fish["closed"], "repeated itself: the same call 20 times in a row");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_thread_stuck_on_one_call_is_told_at_the_fifth_and_ended_at_the_twentieth() {
+    // pod 2026-11-17: a librarian thread that was no goldfish made one call in 293 turns and nothing ended it
+    let h = harness().await;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    api.say("stuck", Some("lp")).await;
+    let mut last = String::new();
+    while let Some(o) = api.output("lp", 30).await {
+        last = o["text"].as_str().unwrap().to_owned();
+        if last.starts_with("Error:") { break; }
+    }
+    assert_eq!(last, "Error: this thread made the same call 20 times in a row (echo {\"text\":\"again\"}). The thread is closed; start a new one.");
+    assert_eq!(h.tools.invocations.load(Ordering::Relaxed), 19, "the 20th identical call was not run");
+    let threads = api.get("/threads").await;
+    let t = threads.as_array().unwrap().iter().find(|t| t["thread"] == "lp").unwrap();
+    assert_eq!(t["closed"], "repeated itself: the same call 20 times in a row");
+    // 20 requests; the sixth is the first to carry the line, as its last message, and it stays in the thread once
+    let bodies = h.model.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 20);
+    for (i, b) in bodies.iter().enumerate() {
+        let notes: Vec<&str> = b["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).filter(|c| c.starts_with("[FreeFitty] You have made this same call")).collect();
+        assert_eq!(notes.len(), usize::from(i >= 5), "request {}", i + 1);
+    }
+    let said = bodies[5]["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(said["role"], "user");
+    assert_eq!(said["content"], "[FreeFitty] You have made this same call 5 times in a row: echo {\"text\":\"again\"}. It was already made and returned the same result each time; that result is above, and calling again will not change it. Use the result, or do something else. A thread that makes the same call 20 times in a row is ended.");
+    // a closed thread takes no more
+    api.say("hello?", Some("lp")).await;
+    let out = api.output("lp", 10).await.unwrap()["text"].as_str().unwrap().to_owned();
+    assert!(out.contains("thread is closed: repeated itself"), "{out}");
     r.shutdown().await;
 }
 

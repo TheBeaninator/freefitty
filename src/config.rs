@@ -33,7 +33,9 @@ pub struct Config {
     /// `shared_messages = true` (the node takes a request's `shared_messages`: a thread born from an expert names its
     /// shared prefix, which StrixFold keeps as a shared state and, with --learn, on disk across restarts), and
     /// `keep_step` (the node keeps states only at multiples of it, StrixFold's 2048-row chunk ends: an export may
-    /// cover that many fewer tokens than the prompt and still be the thread's state, parked or frozen).
+    /// cover that many fewer tokens than the prompt and still be the thread's state, parked or frozen), and
+    /// `reasoning_effort` (sent with every chat request to the node; unset: "low" on a node serving `dsv41`, nothing
+    /// on any other; "" sends nothing).
     #[serde(default)]
     pub node_meta: std::collections::HashMap<String, NodeMeta>,
     /// Slots a node is assumed to have while its /health does not say.
@@ -61,6 +63,15 @@ pub struct Config {
     /// priority thread does instead.
     #[serde(default = "d_live_max")]
     pub live_max: usize,
+    /// The repeat guard, for every thread: when a thread's latest `repeat_nudge` assistant turns in a row made the
+    /// same calls (names and arguments), the next request says so in one line, once; at `repeat_end` in a row the
+    /// thread is ended with that reason, the last turn's calls not run. A person's message or an event starts the
+    /// count again, and turns that only sleep are not counted (but for a goldfish, which has nothing to wait for).
+    /// 0 turns either step off; `repeat_nudge` must be below `repeat_end`.
+    #[serde(default = "d_repeat_nudge")]
+    pub repeat_nudge: usize,
+    #[serde(default = "d_repeat_end")]
+    pub repeat_end: usize,
     /// Park a quiet thread's cached state on this host's disk and put it back into the node that runs its next
     /// turn (strixite cache-xfer = on). A node's own disk tier is small and capped, so a sleeper's state is
     /// otherwise often dropped and its next turn reads the whole prompt again.
@@ -283,6 +294,8 @@ pub struct Config {
 fn d_listen() -> String { "127.0.0.1:8081".into() }
 fn d_data_dir() -> PathBuf { PathBuf::from("data") }
 fn d_model() -> String { "qwen3.8-flash-next".into() }
+/// The model id of DeepSeek V4.1 Flash as StrixFold serves it: its nodes are sent `reasoning_effort` "low" by default.
+pub const DSV41: &str = "dsv41";
 fn d_slots() -> u32 { 2 }
 fn d_spill() -> u64 { 16_384 }
 fn d_true() -> bool { true }
@@ -290,6 +303,8 @@ fn d_park_after() -> u64 { 300 }
 fn d_newcomer_wait() -> u64 { 30 }
 fn d_live_idle() -> u64 { 600 }
 fn d_live_max() -> usize { 2 }
+fn d_repeat_nudge() -> usize { 5 }
+fn d_repeat_end() -> usize { 20 }
 fn d_backup_every() -> u64 { 24 }
 fn d_backup_keep() -> usize { 7 }
 fn d_steer_scale() -> f64 { 8.0 }
@@ -345,6 +360,12 @@ pub struct NodeMeta {
     pub bearer_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_step: Option<u64>,
+    /// The `reasoning_effort` every chat request to this node carries ("low", "medium", "high": what the node's
+    /// engine takes). Unset: "low" on a node serving `dsv41`, nothing on any other. "" sends nothing. DeepSeek V4.1
+    /// with thinking off and no sampling settings decodes greedily into fixed points: pod 2026-11-17, a librarian
+    /// thread made one call in 293 turns, and the same turn replayed with `reasoning_effort` "low" went on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// An on-demand window engine (ondemand.rs): `window_url` exits 0 open / 2 pending / 1 none, `window_up` starts a
     /// window and returns at once. Both or neither, and only on a node with its own `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +410,27 @@ impl Config {
     /// Whether a thread id matches `live_threads`: exactly, or by the prefix before a trailing `*`.
     pub fn live_match(&self, thread: &str) -> bool {
         self.live_threads.iter().any(|p| match p.strip_suffix('*') { Some(pre) => thread.starts_with(pre), None => thread == p })
+    }
+
+    /// The `reasoning_effort` a chat request to `node` carries: its `node_meta` reasoning_effort ("" = none), else
+    /// "low" when it serves `dsv41`, else none.
+    pub fn reasoning_effort(&self, node: &str) -> Option<&str> {
+        match self.node_meta.get(node).and_then(|m| m.reasoning_effort.as_deref()) {
+            Some(e) => Some(e).filter(|e| !e.is_empty()),
+            None => (self.node_model(node) == DSV41).then_some("low"),
+        }
+    }
+
+    /// A chat request as `node` is sent it: with the node's `reasoning_effort`, unless the request names its own.
+    pub fn served<'a>(&self, node: &str, body: &'a serde_json::Value) -> std::borrow::Cow<'a, serde_json::Value> {
+        match self.reasoning_effort(node) {
+            Some(e) if body.get("reasoning_effort").is_none() => {
+                let mut b = body.clone();
+                b["reasoning_effort"] = e.into();
+                std::borrow::Cow::Owned(b)
+            }
+            _ => std::borrow::Cow::Borrowed(body),
+        }
     }
 
     /// The model a node serves: its `node_meta` model, else `model`.
@@ -444,6 +486,9 @@ impl Config {
             if m.window_url.is_some() && m.model.as_deref().is_none_or(|x| x == self.model) {
                 bail!("node_meta {u:?}: a window engine needs its own model (a turn of the default model must never start a window)");
             }
+        }
+        if self.repeat_nudge > 0 && self.repeat_end > 0 && self.repeat_nudge >= self.repeat_end {
+            bail!("repeat_nudge ({}) must be below repeat_end ({})", self.repeat_nudge, self.repeat_end);
         }
         for n in &self.nodes {
             if !(n.starts_with("http://") || n.starts_with("https://")) || n.ends_with('/') {
@@ -633,6 +678,50 @@ mod tests {
         assert_eq!(c.down_wait_s("dsv41"), 900);
         assert_eq!(c.down_wait_s(&c.model.clone()), 120, "the default model keeps node_down_wait_s");
         assert_eq!(c.down_wait_s("other"), 120);
+    }
+
+    #[test]
+    fn dsv41_nodes_are_sent_reasoning_effort_low_unless_node_meta_says() {
+        let toml = r#"
+            nodes = ["http://a:1", "http://f:2", "http://g:3", "http://h:4", "http://q:5"]
+            [node_meta."http://f:2"]
+            model = "dsv41"
+            [node_meta."http://g:3"]
+            model = "dsv41"
+            reasoning_effort = "high"
+            [node_meta."http://h:4"]
+            model = "dsv41"
+            reasoning_effort = ""
+            [node_meta."http://q:5"]
+            reasoning_effort = "medium"
+        "#;
+        let c: Config = toml::from_str(toml).unwrap();
+        assert_eq!(c.reasoning_effort("http://a:1"), None, "nothing for the default model");
+        assert_eq!(c.reasoning_effort("http://f:2"), Some("low"), "dsv41's default");
+        assert_eq!(c.reasoning_effort("http://g:3"), Some("high"), "freefitty.toml says otherwise");
+        assert_eq!(c.reasoning_effort("http://h:4"), None, "\"\" turns it off");
+        assert_eq!(c.reasoning_effort("http://q:5"), Some("medium"), "any node may be given one");
+        let body = serde_json::json!({"model": "dsv41", "messages": []});
+        assert_eq!(c.served("http://f:2", &body)["reasoning_effort"], "low");
+        assert!(c.served("http://a:1", &body).get("reasoning_effort").is_none());
+        assert!(c.served("http://h:4", &body).get("reasoning_effort").is_none());
+        let own = serde_json::json!({"model": "dsv41", "messages": [], "reasoning_effort": "high"});
+        assert_eq!(c.served("http://f:2", &own)["reasoning_effort"], "high", "a request that names its own keeps it");
+        // a pod whose default model is dsv41 needs no node_meta for it
+        let all = Config { model: "dsv41".into(), nodes: vec!["http://f:2".into()], ..Config::default() };
+        assert_eq!(all.reasoning_effort("http://f:2"), Some("low"));
+    }
+
+    #[test]
+    fn the_repeat_guard_counts_come_from_the_config() {
+        let c = Config::fresh();
+        assert_eq!((c.repeat_nudge, c.repeat_end), (5, 20));
+        let c: Config = toml::from_str("repeat_nudge = 3\nrepeat_end = 8\n").unwrap();
+        assert_eq!((c.repeat_nudge, c.repeat_end), (3, 8));
+        let bad = Config { repeat_nudge: 20, ..Config::fresh() };
+        assert!(bad.check().unwrap_err().to_string().contains("repeat_nudge (20) must be below repeat_end (20)"));
+        assert!(Config { repeat_nudge: 0, ..Config::fresh() }.check().is_ok(), "0 turns the line off");
+        assert!(Config { repeat_end: 0, ..Config::fresh() }.check().is_ok(), "0 turns the end off");
     }
 
     #[test]
