@@ -412,8 +412,10 @@ impl Config {
 
     /// The fewest tokens an export of a `prompt_tokens`-token prompt from `node` must cover to be that prompt's own
     /// state (not the system prompt's): all but the last message's few tokens, less the node's keep_step.
+    /// DeepSeek-V4.1 (`dsv41` / strixflerp) keeps states at 2048-token chunk boundaries unless overridden.
     pub fn min_cover(&self, node: &str, prompt_tokens: u64) -> u64 {
-        let step = self.node_meta.get(node).and_then(|m| m.keep_step).unwrap_or(0);
+        let default_step = if self.node_model(node) == DSV41 { 2048 } else { 0 };
+        let step = self.node_meta.get(node).and_then(|m| m.keep_step).unwrap_or(default_step);
         prompt_tokens.saturating_sub(64 + step)
     }
 
