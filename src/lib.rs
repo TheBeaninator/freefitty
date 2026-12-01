@@ -60,7 +60,9 @@ impl Running {
 pub async fn start(cfg: config::Config) -> Result<Running> {
     cfg.check()?;
     let mut tasks = Vec::new();
-    let store = Arc::new(store::Store::open(&cfg.data_dir, cfg.compact_on_start)?);
+    let mut store = store::Store::open(&cfg.data_dir, cfg.compact_on_start)?;
+    if let Some(dir) = &cfg.transcript_dir { store = store.with_transcripts(dir)?; }
+    let store = Arc::new(store);
     // bound first: with no callback_base the tool servers call back to the port actually taken
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await.with_context(|| format!("binding {}", cfg.listen))?;
     let addr = listener.local_addr()?;

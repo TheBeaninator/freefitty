@@ -296,6 +296,16 @@ pub struct Firing {
 
 pub struct Store {
     db: Database,
+    transcripts: Option<Transcripts>,
+}
+
+/// Each thread's session log (config `transcript_dir`): the messages the store committed, one JSON line each, in
+/// `<dir>/<thread>.<created_ms>.jsonl`. Derived from the store, never read back by it: a log behind the store is
+/// caught up from it, and a half-written last line (a crash mid-append) is cut before the next append.
+struct Transcripts {
+    dir: std::path::PathBuf,
+    /// lines each log is known to hold, by file name; a log not here is counted from its file
+    logged: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 pub fn message_kind(m: &Value) -> &'static str {
@@ -307,6 +317,21 @@ pub fn message_kind(m: &Value) -> &'static str {
         Some("assistant") => "assistant_empty",
         _ => "other",
     }
+}
+
+/// The whole lines a log holds; a partial last line (a crash mid-append) is cut off first.
+fn whole_lines(path: &Path) -> Result<u64> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if end < bytes.len() {
+        let f = std::fs::OpenOptions::new().write(true).open(path)?;
+        f.set_len(end as u64).with_context(|| format!("cutting the half line off {}", path.display()))?;
+    }
+    Ok(bytes[..end].iter().filter(|b| **b == b'\n').count() as u64)
 }
 
 fn enc<T: Serialize>(v: &T) -> Vec<u8> {
@@ -354,7 +379,72 @@ impl Store {
             let after = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
             tracing::info!("store compacted: {:.1} -> {:.1} MB in {:.1}s", before as f64 / 1e6, after as f64 / 1e6, t.elapsed().as_secs_f64());
         }
-        Ok(Store { db })
+        Ok(Store { db, transcripts: None })
+    }
+
+    /// Keep every thread's session log in `dir`, catching each one up with the store now.
+    pub fn with_transcripts(mut self, dir: &Path) -> Result<Store> {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        self.transcripts = Some(Transcripts { dir: dir.to_path_buf(), logged: Default::default() });
+        let threads = self.threads()?;
+        let mut caught = 0;
+        for (id, m) in &threads {
+            caught += self.log_thread(id, m)?;
+        }
+        tracing::info!("transcripts in {}: {} threads, {caught} messages caught up", dir.display(), threads.len());
+        Ok(self)
+    }
+
+    /// The session log a thread's messages go to.
+    pub fn transcript_path(&self, thread: &str, created_ms: u64) -> Option<std::path::PathBuf> {
+        self.transcripts.as_ref().map(|t| t.dir.join(format!("{thread}.{created_ms}.jsonl")))
+    }
+
+    /// Append what the store holds past the end of a thread's log; the messages appended.
+    fn log_thread(&self, thread: &str, meta: &ThreadMeta) -> Result<u64> {
+        use std::io::Write;
+        let Some(t) = &self.transcripts else { return Ok(0) };
+        let name = format!("{thread}.{}.jsonl", meta.created_ms);
+        let path = t.dir.join(&name);
+        let mut logged = t.logged.lock().unwrap_or_else(|e| e.into_inner());
+        let have = match logged.get(&name) {
+            Some(n) => *n,
+            None => whole_lines(&path)?,
+        };
+        if have >= meta.messages {
+            logged.insert(name, have);
+            return Ok(0);
+        }
+        let r = self.db.begin_read()?;
+        let table = r.open_table(MESSAGES)?;
+        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut text = String::new();
+        let mut n = 0;
+        for e in table.range((thread, have)..(thread, u64::MAX))? {
+            let (k, v) = e?;
+            let message: Value = dec(v.value())?;
+            let line = serde_json::json!({"thread": thread, "created_ms": meta.created_ms, "index": k.value().1, "at": at, "message": message});
+            text.push_str(&line.to_string());
+            text.push('\n');
+            n += 1;
+        }
+        let res = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(text.as_bytes()));
+        match res {
+            Ok(()) => { logged.insert(name, have + n); Ok(n) }
+            Err(e) => {
+                // counted again from the file next time
+                logged.remove(&name);
+                Err(e).with_context(|| format!("appending to {}", path.display()))
+            }
+        }
+    }
+
+    /// After a commit: the thread's log catches up. A failure is logged, not returned: the store committed, and
+    /// the next append (or the next start) writes what is missing.
+    fn after_commit(&self, thread: &str) {
+        if self.transcripts.is_none() { return; }
+        let res = self.thread(thread).and_then(|m| match m { Some(m) => self.log_thread(thread, &m), None => Ok(0) });
+        if let Err(e) = res { tracing::warn!("transcript of {thread}: {e:#}"); }
     }
 
     /// A consistent snapshot of every table into a new redb file at `to` (written beside it and renamed), taken
@@ -569,6 +659,7 @@ impl Store {
             threads.insert(thread, enc(&m).as_slice())?;
         }
         w.commit()?;
+        self.after_commit(thread);
         Ok(())
     }
 
@@ -840,6 +931,7 @@ impl Store {
         // after the tables above are closed: an alert it raises opens some of them again
         if let Some(d) = &c.run_done { new_events.extend(Self::apply_run_done(&w, d)?); }
         w.commit()?;
+        self.after_commit(c.thread);
         Ok(Some((new_events, new_replies)))
     }
 
@@ -1378,5 +1470,49 @@ mod tests {
         assert!(del.get("old").unwrap().is_none(), "a week-quiet tombstone is gone");
         assert!(del.get("firing").unwrap().is_some(), "one still turning events away stays");
         assert!(del.get("recent").unwrap().is_some() && del.get("t1").unwrap().is_some());
+    }
+
+    #[test]
+    fn transcripts_follow_the_store_and_catch_up_after_a_crash() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("logs");
+        let msg = |r: &str, t: &str| serde_json::json!({"role": r, "content": t});
+        let created;
+        {
+            let s = Store::open(d.path(), false).unwrap().with_transcripts(&logs).unwrap();
+            s.import_messages("t1", &[msg("user", "one"), msg("assistant", "two")]).unwrap();
+            created = s.thread("t1").unwrap().unwrap().created_ms;
+            let path = s.transcript_path("t1", created).unwrap();
+            let lines: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(lines.len(), 2);
+            assert_eq!((lines[1]["thread"].as_str(), lines[1]["index"].as_u64(), lines[1]["message"]["content"].as_str()), (Some("t1"), Some(1), Some("two")));
+            assert_eq!(lines[0]["created_ms"].as_u64(), Some(created));
+            // a crash: the second line half written, and a message the log never got
+            let text = std::fs::read_to_string(&path).unwrap();
+            let first = text.lines().next().unwrap().len() + 1;
+            std::fs::write(&path, &text[..first + 10]).unwrap();
+            let w = s.db.begin_write().unwrap();
+            {
+                let mut m = w.open_table(MESSAGES).unwrap();
+                m.insert(("t1", 2), enc(&msg("user", "three")).as_slice()).unwrap();
+                let mut t = w.open_table(THREADS).unwrap();
+                let mut meta: ThreadMeta = dec(t.get("t1").unwrap().unwrap().value()).unwrap();
+                meta.messages = 3;
+                t.insert("t1", enc(&meta).as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let s = Store::open(d.path(), false).unwrap().with_transcripts(&logs).unwrap();
+        let path = s.transcript_path("t1", created).unwrap();
+        let idx: Vec<u64> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["index"].as_u64().unwrap()).collect();
+        assert_eq!(idx, vec![0, 1, 2], "the half line is cut and the log caught up from the store");
+        // a thread id used again after a delete is a new log; the old one stays
+        s.delete_thread("t1").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.import_messages("t1", &[msg("user", "again")]).unwrap();
+        let again = s.thread("t1").unwrap().unwrap().created_ms;
+        assert_ne!(again, created);
+        assert_eq!(std::fs::read_to_string(s.transcript_path("t1", again).unwrap()).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
     }
 }

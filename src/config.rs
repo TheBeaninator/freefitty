@@ -143,6 +143,12 @@ pub struct Config {
     /// Bearer (or last path segment) for /rap/callback: tool servers. It can only deliver tool results.
     #[serde(default)]
     pub callback_token: String,
+    /// Read `operator_token` from this file instead (its contents, trimmed): an installer keeps the config a plain
+    /// file it manages and the tokens in secret files of their own. Not both.
+    #[serde(default)]
+    pub operator_token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub callback_token_file: Option<PathBuf>,
     /// Tokens the model may write per turn.
     #[serde(default = "d_max_output")]
     pub max_output_tokens: u64,
@@ -286,6 +292,13 @@ pub struct Config {
     pub max_hops: u64,
     #[serde(default = "d_max_handoffs")]
     pub max_handoffs_per_hour: u32,
+    /// Each thread's session log: every message the store commits is appended, as one JSON line, to
+    /// `<transcript_dir>/<thread>.<created_ms>.jsonl` (`{thread, created_ms, index, at, message}`, `at` when the line
+    /// was written; a thread id used again after a delete is a new file). The store stays the truth: a log behind it
+    /// (a crash between the commit and the append) is caught up from the store at start and before the next append.
+    /// Unset: none.
+    #[serde(default)]
+    pub transcript_dir: Option<PathBuf>,
     /// The file this config was loaded from (`Config::load`), so its directory stays closed to the model.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
@@ -450,6 +463,15 @@ impl Config {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut c: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         c.config_path = Some(path.to_path_buf());
+        for (name, file, token) in [
+            ("operator_token", &c.operator_token_file, &mut c.operator_token),
+            ("callback_token", &c.callback_token_file, &mut c.callback_token),
+        ] {
+            if let Some(f) = file {
+                if !token.is_empty() { bail!("{}: set {name} or {name}_file, not both", path.display()); }
+                *token = std::fs::read_to_string(f).with_context(|| format!("reading {name}_file {}", f.display()))?.trim().to_owned();
+            }
+        }
         c.check()?;
         Ok(c)
     }
@@ -459,7 +481,13 @@ impl Config {
         let real = std::fs::canonicalize(p).with_context(|| format!("reading {p}"))?;
         let under = |d: &Path| std::fs::canonicalize(d).is_ok_and(|d| real.starts_with(d));
         let park = self.park_dir.clone().unwrap_or_else(|| self.data_dir.join("parked"));
-        let own = [Some(self.data_dir.as_path()), Some(park.as_path()), self.config_path.as_deref().and_then(|c| c.parent())];
+        let own = [
+            Some(self.data_dir.as_path()),
+            Some(park.as_path()),
+            self.config_path.as_deref().and_then(|c| c.parent()),
+            self.operator_token_file.as_deref(),
+            self.callback_token_file.as_deref(),
+        ];
         let expert_defs = self.experts_dir.as_deref().is_some_and(under);
         if own.into_iter().flatten().any(under) && !expert_defs {
             bail!("{p} is in FreeFitty's own files, which no thread reads");
@@ -750,4 +778,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tokens_come_from_their_files_and_never_both_ways() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("secrets");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(t.path().join("conf")).unwrap();
+        std::fs::write(d.join("op"), "operatortoken-0123456789\n").unwrap();
+        std::fs::write(d.join("cb"), "callbacktoken-0123456789").unwrap();
+        std::fs::write(d.join("notes.md"), "x").unwrap();
+        let cfg = t.path().join("conf/freefitty.toml");
+        let files = format!("operator_token_file = {:?}\ncallback_token_file = {:?}\n", d.join("op"), d.join("cb"));
+        std::fs::write(&cfg, &files).unwrap();
+        let c = Config::load(&cfg).unwrap();
+        assert_eq!((c.operator_token.as_str(), c.callback_token.as_str()), ("operatortoken-0123456789", "callbacktoken-0123456789"));
+        let mut c2 = c.clone();
+        c2.read_roots = vec![d.clone()];
+        assert!(c2.model_read(&d.join("notes.md").display().to_string()).is_ok());
+        assert!(c2.model_read(&d.join("op").display().to_string()).unwrap_err().to_string().contains("FreeFitty's own"), "a token file stays closed");
+        std::fs::write(&cfg, format!("{files}operator_token = \"inline-token-0123456789\"\n")).unwrap();
+        assert!(Config::load(&cfg).err().unwrap().to_string().contains("not both"));
+    }
 }

@@ -171,7 +171,8 @@ async fn main() -> Result<()> {
             }
             tracing::info!("freefitty {}", freefitty::BUILD);
             let cfg = Config::load(&cli.config)?;
-            if cfg.nodes.is_empty() { bail!("no nodes in {}", cli.config.display()); }
+            // a host whose engines are not set up yet still holds its threads: nothing runs while no node is up
+            if cfg.nodes.is_empty() { tracing::warn!("no nodes in {}: threads wait until nodes are configured", cli.config.display()); }
             let running = freefitty::start(cfg).await?;
             let fault = running.fault.clone();
             let faulted = tokio::select! {
