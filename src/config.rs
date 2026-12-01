@@ -132,6 +132,10 @@ pub struct Config {
     /// file at use, so the token stays out of this file and can be rotated without a restart.
     #[serde(default)]
     pub tool_server_tokens: std::collections::BTreeMap<String, String>,
+    /// Bearer tokens for inference nodes that ask for one (e.g. cache export/import), keyed by node URL.
+    /// Supports `file:<path>` like `tool_server_tokens`; merged into `node_meta[url].bearer_token` at load.
+    #[serde(default)]
+    pub node_tokens: std::collections::BTreeMap<String, String>,
     #[serde(default = "d_toolset_refresh")]
     pub toolset_refresh_s: u64,
     /// The address tool servers post results to. They append /rap/callback/<callback_token>.
@@ -470,6 +474,37 @@ impl Config {
             if let Some(f) = file {
                 if !token.is_empty() { bail!("{}: set {name} or {name}_file, not both", path.display()); }
                 *token = std::fs::read_to_string(f).with_context(|| format!("reading {name}_file {}", f.display()))?.trim().to_owned();
+            }
+        }
+        for (url, raw) in &c.node_tokens {
+            let resolved = if let Some(file_path) = raw.strip_prefix("file:") {
+                let t = std::fs::read_to_string(file_path)
+                    .with_context(|| format!("reading node_tokens for {url} from {file_path}"))?
+                    .trim()
+                    .to_owned();
+                if t.is_empty() {
+                    bail!("{}: node_tokens file {file_path} for {url} is empty", path.display());
+                }
+                t
+            } else {
+                raw.trim().to_owned()
+            };
+            if !resolved.is_empty() {
+                c.node_meta.entry(url.clone()).or_default().bearer_token = Some(resolved);
+            }
+        }
+        for (url, meta) in &mut c.node_meta {
+            if let Some(raw) = meta.bearer_token.as_deref() {
+                if let Some(file_path) = raw.strip_prefix("file:") {
+                    let t = std::fs::read_to_string(file_path)
+                        .with_context(|| format!("reading bearer_token for {url} from {file_path}"))?
+                        .trim()
+                        .to_owned();
+                    if t.is_empty() {
+                        bail!("{}: bearer_token file {file_path} for {url} is empty", path.display());
+                    }
+                    meta.bearer_token = Some(t);
+                }
             }
         }
         c.check()?;
