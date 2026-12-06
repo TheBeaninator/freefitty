@@ -6,9 +6,10 @@ parking (a sleeping thread's state saved on the scheduler's disk), moving a thre
 and frozen experts (a reading's state saved once and imported into any node). Without them FreeFitty still runs, and
 every one of those becomes a re-read of the prompt.
 
-The reference implementation is the pod's strixite build (`cache-xfer = on`); the pod's StrixFold build serves
-export and import the same way. Neither patch is in the public repositories yet, so this document is the contract another engine
-implements. The key words MUST, SHOULD and MAY are used as in RFC 2119.
+The primary implementation on `podcore` is [strixflerp](https://github.com/TheBeaninator/strixflerp)'s
+`dsv41-flash.strixfold-tp4` recipe (`SFCX` v1 wire format in `cache_wire.zig` / `cache_routes.zig`, with
+`--cache-transfer-key` authentication). This document is the contract any engine implements to participate in parking,
+cache moves, and frozen experts. The key words MUST, SHOULD and MAY are used as in RFC 2119.
 
 ## Terms
 
@@ -114,8 +115,9 @@ Both export and import carry conversation contents, and an import changes what a
 that shares the imported prefix: an import is a way to poison a cache. A server MUST require authentication on the
 three routes on any interface other than loopback; on loopback it MAY leave them open.
 
-The reference build does not meet this yet: the pod's strixite serves the routes without authentication, on a rail
-network nothing outside the pod can reach. It fails checklist item 6 until it does. FreeFitty sends a node's `node_meta` `bearer_token`, when set, on these routes as on every other.
+`strixflerp`'s `dsv41-flash.strixfold-tp4` serves these routes with `--cache-transfer-key` HMAC-authenticated state
+bytes and bearer auth when configured. FreeFitty sends a node's `node_meta` `bearer_token` (or `node_tokens` entry),
+when set, on these routes as on every other.
 
 ## Mapping another engine
 

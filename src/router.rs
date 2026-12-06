@@ -661,6 +661,7 @@ impl Router {
             // a shorter entry (the system prompt's) is not this thread's state: worth nothing parked
             tracing::info!("{from}: the export covered {covered} of the {min_tokens} tokens wanted; not parked");
             let _ = tokio::fs::remove_file(path).await;
+            let _ = tokio::fs::remove_file(crate::park::tokens_path(path)).await;
             r = None;
         }
         let r = r.map(|(n, _)| n);
@@ -669,9 +670,9 @@ impl Router {
         Ok(r)
     }
 
-    /// `save_state`, retried until the entry covers at least `min_tokens`: strixite answers a turn first and
-    /// caches its entries after, so an export sent the moment a reply arrives gets an older, shorter entry (the
-    /// system prompt's). After about 10 s the shorter entry is kept. (bytes, tokens covered).
+    /// `save_state`, retried until the entry covers at least `min_tokens`: some inference servers answer a turn
+    /// first and cache its entries after, so an export sent the moment a reply arrives gets an older, shorter entry
+    /// (the system prompt's). After about 10 s the shorter entry is kept. (bytes, tokens covered).
     pub async fn save_state_covering(&self, from: &str, body: &Value, path: &Path, min_tokens: u64) -> Result<Option<(u64, u64)>> {
         let mut last = None;
         for attempt in 0..20 {
@@ -713,30 +714,44 @@ impl Router {
             anyhow::Ok(n)
         }.await;
         if written.is_err() { let _ = tokio::fs::remove_file(&part).await; }
-        Ok(Some((written?, tokens)))
+        let n = written?;
+        let tok_path = crate::park::tokens_path(path);
+        if tokens > 0 {
+            let tok_part = crate::park::part_path(&tok_path);
+            if tokio::fs::write(&tok_part, format!("{tokens}\n")).await.is_ok() {
+                if tokio::fs::rename(&tok_part, &tok_path).await.is_err() {
+                    let _ = tokio::fs::remove_file(&tok_part).await;
+                }
+            } else {
+                let _ = tokio::fs::remove_file(&tok_part).await;
+            }
+        } else {
+            let _ = tokio::fs::remove_file(&tok_path).await;
+        }
+        Ok(Some((n, tokens)))
     }
 
-    /// How many tokens of this request's prompt a node's prompt cache holds (strixite POST /cache/probe); None when
-    /// the node cannot say (an older strixite), so the caller sends the state.
+    /// How many tokens of this request's prompt a node's prompt cache holds (`POST /cache/probe`); None when
+    /// the node cannot say, so the caller sends the state.
     async fn probe(&self, url: &str, body: &Value) -> Option<u64> {
         let r = self.to_node(&url, self.xfer_client.post(format!("{url}/cache/probe"))).json(body).timeout(Duration::from_secs(10)).send().await.ok()?;
         if !r.status().is_success() { return None; }
         r.json::<Value>().await.ok()?.get("tokens")?.as_u64()
     }
 
-    /// The steering vectors EVERY up node holds (strixite GET /steer): name -> layer. A thread may be placed on any
-    /// node, so a vector one node lacks would fail there: the intersection. A node that answers 404 (no steer-dir)
-    /// holds none; one that cannot be reached is tried three times and then named in the error, so a blip is not
-    /// mistaken for a missing vector. Err when no node is up or one stays unreachable.
-    /// Whether every up node takes `steer_scope` (GET /steer answers "scope": true). Err when no node is up or one
-    /// stays unreachable; a node without vectors (404) does not take it.
+    /// The steering vectors EVERY up node holds (`GET /steer`): name -> layer. A thread may be placed on any
+    /// node, so a vector one node lacks would fail there: the intersection. A node that answers 404/405/501
+    /// (no steering served) holds none; one that cannot be reached is tried three times and then named in the
+    /// error, so a blip is not mistaken for a missing vector. Err when no node is up or one stays unreachable.
+    /// Whether every up node takes `steer_scope` (`GET /steer` answers `"scope": true`). Err when no node is up
+    /// or one stays unreachable; a node without steering (404/405/501) does not take it.
     pub async fn steer_scope_everywhere(&self) -> Result<bool, String> {
         let mut any = false;
         for url in self.up_nodes().await {
             let mut got = None;
             for attempt in 0..3 {
                 match self.to_node(&url, self.client.get(format!("{url}/steer"))).timeout(Duration::from_secs(5)).send().await {
-                    Ok(r) if r.status().as_u16() == 404 => { got = Some(false); break; }
+                    Ok(r) if matches!(r.status().as_u16(), 404 | 405 | 501) => { got = Some(false); break; }
                     Ok(r) if r.status().is_success() => {
                         let v: Value = r.json().await.unwrap_or(Value::Null);
                         got = Some(v.get("scope").and_then(|s| s.as_bool()) == Some(true));
@@ -760,7 +775,7 @@ impl Router {
             let mut held = None;
             for attempt in 0..3 {
                 match self.to_node(&url, self.client.get(format!("{url}/steer"))).timeout(Duration::from_secs(5)).send().await {
-                    Ok(r) if r.status().as_u16() == 404 => { held = Some(Default::default()); break; }
+                    Ok(r) if matches!(r.status().as_u16(), 404 | 405 | 501) => { held = Some(Default::default()); break; }
                     Ok(r) if r.status().is_success() => {
                         let v: Value = r.json().await.unwrap_or(Value::Null);
                         held = Some(v.get("vectors").and_then(|a| a.as_array()).into_iter().flatten()

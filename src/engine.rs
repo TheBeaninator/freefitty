@@ -106,11 +106,23 @@ pub fn own_scale(meta: &ThreadMeta) -> Option<f64> {
     (meta.prompt_est > 0 && meta.prompt_tokens > meta.prompt_est).then(|| meta.prompt_tokens as f64 / meta.prompt_est as f64)
 }
 
-/// The node's count in a context-overflow message ("the prompt is N tokens"), if it says.
+/// The node's count in a context-overflow message, if it says.
+/// Matches `serve.flerp.http`/strixite ("prompt is N"), `dsv41-flash.strixfold-tp4` ("rendered prompt has N"),
+/// `gguf.llamacpp-cpu` ("request (N tokens)"), and `glm53-flash.enginelab-tp4` ("prompt of N tokens").
 pub fn overflow_count(msg: &str) -> Option<u64> {
-    let i = msg.find("prompt is ")? + "prompt is ".len();
-    let digits: String = msg[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok().filter(|&n| n > 0)
+    let m = msg.to_ascii_lowercase();
+    for prefix in ["prompt is ", "rendered prompt has ", "request (", "prompt of "] {
+        if let Some(pos) = m.find(prefix) {
+            let start = pos + prefix.len();
+            let digits: String = m[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A node's 400 that says the prompt does not fit its context: no retry fixes it.
@@ -118,7 +130,17 @@ pub fn is_context_overflow(msg: &str) -> bool {
     // the servers' own phrasings only: an overflow closes the thread, so any other 400 that happens to mention
     // context and tokens must not read as one (review 2026-11-11)
     let m = msg.to_ascii_lowercase();
-    ["the context holds", "maximum context length", "exceeds the available context size", "exceed the context window", "exceeds the context window", "context_length_exceeded"]
+    [
+        "the context holds",
+        "maximum context length",
+        "exceeds the available context size",
+        "exceed the context window",
+        "exceeds the context window",
+        "context_length_exceeded",
+        "does not fit the context",
+        "does not fit options.num_ctx",
+        "exceeds context capacity",
+    ]
         .iter().any(|p| m.contains(p))
 }
 
@@ -1465,7 +1487,27 @@ mod tests {
 
     #[test]
     fn overflow_messages_are_fatal() {
-        assert!(is_context_overflow("http://n:5300 answered 400 Bad Request: {\"error\":{\"message\":\"the prompt is 267832 tokens; the context holds 262144\"}}"));
+        // serve.flerp.http / strixite
+        let m_flerp = "http://n:5300 answered 400 Bad Request: {\"error\":{\"message\":\"the prompt is 267832 tokens; the context holds 262144\"}}";
+        assert!(is_context_overflow(m_flerp));
+        assert_eq!(overflow_count(m_flerp), Some(267832));
+        // dsv41-flash.strixfold-tp4 (chat.zig)
+        let m_sf = "http://n:18080 answered 400 Bad Request: {\"error\":{\"message\":\"This model's maximum context length is 524288 tokens, but the rendered prompt has 530112 tokens (and 16384 max_tokens), which exceeds the context window.\"}}";
+        assert!(is_context_overflow(m_sf));
+        assert_eq!(overflow_count(m_sf), Some(530112));
+        // gguf.llamacpp-cpu (server-context.cpp)
+        let m_llama = "http://n:8080 answered 400 Bad Request: {\"error\":{\"message\":\"request (135000 tokens) exceeds the available context size (131072 tokens), try increasing it\"}}";
+        assert!(is_context_overflow(m_llama));
+        assert_eq!(overflow_count(m_llama), Some(135000));
+        // glm53-flash.enginelab-tp4 (api.cpp)
+        let m_el1 = "http://n:18080 answered 400 Bad Request: {\"error\":{\"message\":\"prompt of 270000 tokens does not fit the context of 262144 tokens\"}}";
+        assert!(is_context_overflow(m_el1));
+        assert_eq!(overflow_count(m_el1), Some(270000));
+        let m_el2 = "http://n:18080 answered 400 Bad Request: {\"error\":{\"message\":\"prompt of 9000 tokens does not fit options.num_ctx of 8192 tokens\"}}";
+        assert!(is_context_overflow(m_el2));
+        assert_eq!(overflow_count(m_el2), Some(9000));
+        assert!(is_context_overflow("http://n:18080 answered 400 Bad Request: {\"error\":{\"message\":\"request exceeds context capacity\"}}"));
+
         assert!(is_context_overflow("This model's maximum context length is 262144 tokens"));
         assert!(!is_context_overflow("400 Bad Request: unknown field tool_choice"));
         assert!(is_context_overflow("the request exceeds the available context size, try increasing it"));

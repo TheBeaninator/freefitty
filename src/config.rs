@@ -21,8 +21,8 @@ pub struct Config {
     /// `node_meta` says otherwise.
     #[serde(default = "d_model")]
     pub model: String,
-    /// The strixite nodes, http://host:port (the rail addresses on the pod). A thread stays on the node that
-    /// holds its prompt cache; a full node's long thread moves with its cache when `move_threads` is on.
+    /// Inference node URLs, http://host:port (typically strixflerp recipes on the pod rail). A thread stays on
+    /// the node that holds its prompt cache; a full node's long thread moves with its cache when `move_threads` is on.
     #[serde(default)]
     pub nodes: Vec<String>,
     /// What a node's /health does not say, by node URL: `[node_meta."http://10.42.0.50:18080"]` with `model`
@@ -44,7 +44,7 @@ pub struct Config {
     /// A thread whose prompt is under this many tokens may spill to another node, which reads it again.
     #[serde(default = "d_spill")]
     pub spill_tokens: u64,
-    /// Move longer threads between nodes with their cached state (strixite cache-xfer = on).
+    /// Move longer threads between nodes with their cached state (`POST /cache/export` -> `POST /cache/import`).
     #[serde(default = "d_true")]
     pub move_threads: bool,
     /// A new thread yields freed slots to threads waiting for their home node for at most this long, then takes
@@ -73,8 +73,8 @@ pub struct Config {
     #[serde(default = "d_repeat_end")]
     pub repeat_end: usize,
     /// Park a quiet thread's cached state on this host's disk and put it back into the node that runs its next
-    /// turn (strixite cache-xfer = on). A node's own disk tier is small and capped, so a sleeper's state is
-    /// otherwise often dropped and its next turn reads the whole prompt again.
+    /// turn (`POST /cache/export` / `POST /cache/import`). A node's own disk tier is small and capped, so a
+    /// sleeper's state is otherwise often dropped and its next turn reads the whole prompt again.
     #[serde(default = "d_true")]
     pub park: bool,
     /// Where parked state goes; unset = `<data_dir>/parked`.

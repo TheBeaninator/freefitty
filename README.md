@@ -32,63 +32,75 @@ can be saved, moved and shared (parking, cache moves, frozen experts).
 
 ## Where it runs
 
-The pod: pod-control (the scheduler) and the [strixite](https://github.com/shawnshekari/strixite) nodes on a 100 GbE
-rail, all Strix Halo machines. Each node serves one model, by default `model`; `node_meta` names another per node,
-with its context length and slots, so the strixite workers (two slots, 262,144 tokens) and the StrixFold pair
-(DeepSeek V4.1 across two nodes; [StrixFold](https://github.com/TheBeaninator/StrixFold), from
-[TensorFold](https://github.com/ashhart/TensorFold)) are nodes of one router, and a turn runs only on nodes serving
-its model. A node can be an on-demand window engine (`window_url`, `window_up`): when a turn of its model finds it down, FreeFitty asks for a window, a capped number of turns wait while it loads, the rest are deferred without counting an attempt, and the window's own time limit ends it. The pod's work cards run as FreeFitty threads: pod-ff opens a thread per card round and watches it, pod-hands is the tool server the threads call, and the board decides what runs.
-In about 6,900 lines of Rust: a queue with due times and a scheduler; one [redb](https://github.com/cberner/redb)
+FreeFitty is engine-agnostic: any OpenAI-compatible inference server works as a node, and richer capabilities
+(health-based placement, cache transfer, shared prefixes, activation steering) activate per node when the server
+advertises them.
+
+On `podcore`, FreeFitty runs as the `freefitty.service` system unit and routes turns across
+[strixflerp](https://github.com/TheBeaninator/strixflerp) engine recipes registered in `podcore`'s `[[engines]]`
+catalog (built by `engine-strixflerp`, such as `dsv41-flash.strixfold-tp4` across the 100 GbE rail or
+`gguf.llamacpp-cpu`). Each node serves one model, by default `model`; `node_meta` names another per node, with its
+context length, slot count, and optional engine hints (`shared_messages`, `keep_step`, `reasoning_effort`), so
+heterogeneous recipes share one router and every turn runs only on nodes serving its model. A node can also be an
+on-demand window engine (`window_url`, `window_up`): when a turn of its model finds it down, FreeFitty asks for a
+window, a capped number of turns wait while it loads, the rest are deferred without counting an attempt, and the
+window's own time limit ends it. On `podcore`, `pod-work` opens a thread per card round and watches it, `pod-hands`
+is the RAP tool server the threads call, `buzz-rap` bridges Buzz channels, `beekeeper-sync` syncs Beekeeper state,
+and `steward` watches the cluster.
+
+In about 10,800 lines of Rust: a queue with due times and a scheduler; one [redb](https://github.com/cberner/redb)
 file for every table; the nodes' own slot counts for capacity; one process for the API, the queue, the router, the
 tool calls and their callbacks; a systemd unit.
 
 ## What it needs from a node
 
-FreeFitty is built for the pod's own inference servers, and several features depend on endpoints only they have.
-Those endpoints are the pod's patches to strixite and StrixFold, and the patches are not in the public strixite or
-StrixFold repositories, so outside the pod those features are off, and a plain OpenAI-compatible endpoint is not
-enough to run FreeFitty as described here.
+FreeFitty layers capabilities by what each node serves. Only the first row is required; every row below it is
+discovered or configured per node and degrades cleanly when absent.
 
-| Needs | Used for | Where it comes from |
-|---|---|---|
-| `POST /v1/chat/completions` with OpenAI tool calls | every turn | any OpenAI-compatible server |
-| `GET /health` with `slots`, `busy_slots`, `queued`, `context_length` | placement and the context budget | upstream strixite; StrixFold's `max_batch_size` and `live` are read too |
-| `POST /cache/export`, `/cache/import`, `/cache/probe` | parking, moving a thread with its cache, frozen experts | pod patches (strixite `cache-xfer`, StrixFold); the contract is [docs/cache-routes.md](docs/cache-routes.md) |
-| `GET /steer`, `steer` and `steer_scope` in requests | persona experts | pod patches to strixite |
-| `shared_messages`, `keep_step` | an expert's shared prefix on StrixFold | pod patches to StrixFold |
+| Tier | Route / Field | Used for | Supported by |
+|---|---|---|---|
+| Required | `POST /v1/chat/completions` with OpenAI tool calls | every turn | any OpenAI-compatible server (`strixflerp` recipes, llama.cpp, vLLM, etc.) |
+| Discovery | `GET /health` with `slots`, `busy_slots`, `queued`, `context_length` (or `max_batch_size` / `live`) | placement and context budget | `strixflerp` HTTP servers (`serve.flerp.http`, `strixfold-tp4`, `enginelab-tp4`, `llamacpp`); falls back to `GET /v1/models` on 404 |
+| Cache transfer (optional) | `POST /cache/export`, `/cache/import`, `/cache/probe` | parking, moving a thread with its cache, frozen experts | `strixflerp` `dsv41-flash.strixfold-tp4` (`SFCX` v1) and any engine implementing [docs/cache-routes.md](docs/cache-routes.md) |
+| Prefix hints (optional) | `shared_messages`, `keep_step` | shared expert prefix and chunk-aligned cache exports | `strixflerp` `dsv41-flash.strixfold-tp4` (`keep_step = 2048` by default for `dsv41`) |
+| Steering (optional) | `GET /steer`, `steer`, `steer_scope` | persona experts | engines that serve steering vectors (`404`/`405`/`501` = no steering) |
 
-Against a server that has only the first row (vLLM, llama.cpp's server, and the like): a 404 on `/health` falls back
-to `GET /v1/models` to tell whether the node is up; nothing is parked, moved with its cache or frozen (each answers
-with an error and the thread reads its prompt again); set `max_context_tokens`, since without a context length the
-budget window and the pre-send check are off; leave steering unset. A node behind an API key gets it as
-`node_meta."<url>".bearer_token`, sent as `Authorization: Bearer` on every request to that node. Placement assumes each node keeps a prefix cache per
+Against a plain OpenAI-compatible server (only the first row): a 404 on `/health` falls back to `GET /v1/models` to
+tell whether the node is up; nothing is parked, moved with its cache or frozen (the discovery probe turns cache
+transfer off for that node and the thread reads its prompt again); set `max_context_tokens` (or `node_meta."<url>".context_length`),
+since without a context length the budget window and pre-send check are off; leave steering unset. A node behind an
+API key gets it as `node_meta."<url>".bearer_token` or `node_tokens."<url>"` (which supports `file:<path>`), sent as
+`Authorization: Bearer` on every request to that node. Placement assumes each node keeps a prefix cache per
 conversation; without one every turn re-reads its whole prompt.
 
-### Minimal setup: public strixite or StrixFold
+### Minimal setup
 
-Turns, sleeps, RAP tools, compaction, the budget window, experts and goldfish need only the public routes; what is
-off without the pod patches is everything that moves a cache (parking, moves, frozen experts: an expert is read again at each birth) and
-steering. A test (`a_stock_node_runs_turns_tools_and_goldfish_with_the_pod_features_off`) runs that flow against a
-scripted node with only upstream strixite's routes and against one with only `/v1/chat/completions` and
-`/v1/models`.
+Turns, sleeps, RAP tools, compaction, the budget window, experts and goldfish need only `/v1/chat/completions` plus
+`/health` (or `/v1/models`). `a_stock_node_runs_turns_tools_and_goldfish_with_the_pod_features_off` in `tests/e2e.rs`
+verifies this flow against a node with only standard OpenAI routes.
 
 ```
-# one upstream strixite server (its /health says slots and context length)
+# one inference server (its /health reports slots and context length)
 freefitty init --nodes http://127.0.0.1:8080 --model <the model it serves> --listen 127.0.0.1:8191
 ```
 
-For a public StrixFold server, when it runs with an API key (its `/health` then says only `{"status":"ok"}`), add
-the key and what `/health` would have said:
+For an engine running behind an API key (where `/health` may return only `{"status":"ok"}`), configure its token and
+capacity explicitly:
 
 ```toml
+[node_tokens]
+"http://10.0.0.5:18080" = "file:/etc/freefitty/node.token"
+
 [node_meta."http://10.0.0.5:18080"]
-bearer_token = "<the server's API key>"
-slots = 1                                  # its max_batch_size
-context_length = 131072
+model = "dsv41"
+slots = 16
+context_length = 524288
+shared_messages = true
+keep_step = 2048
 ```
 
-Leave `grant_cmd`, `[[steer]]` in experts and `node_meta` `shared_messages` unset. Without `tool_servers` a thread
-has only the built-in tools (sleep, experts, recall and the like).
+Leave `grant_cmd`, `[[steer]]` in experts and `node_meta` `shared_messages` unset when the node does not use them.
+Without `tool_servers` a thread has only the built-in tools (sleep, experts, recall and the like).
 
 ## Run it
 
@@ -131,16 +143,18 @@ the thread id, so any Buzz event traces back to the thread that made it.
 
 ## Configuration
 
-Every setting is in `freefitty.toml`; nothing comes from the environment except `FREEFITTY_LOG_FORMAT`. The sections
-below explain each one; this is the list, with defaults.
+Every runtime setting is in `freefitty.toml`; nothing comes from the environment except `FREEFITTY_LOG_FORMAT`
+(at build time, `FREEFITTY_COMMIT` overrides the embedded git SHA when building from an exported source tree).
+The sections below explain each one; this is the list, with defaults.
 
 | Key | Default | What it is |
 |---|---|---|
 | `listen` | `127.0.0.1:8081` | API address (`init --listen` sets it) |
 | `data_dir` | `data` | store, parked and frozen states, backups, instructions |
 | `model` | `qwen3.8-flash-next` | the model a thread runs on unless its expert names another, and every node's unless `node_meta` says |
-| `nodes` | none | node URLs |
-| `node_meta."<url>"` | none | per node: `model`, `context_length`, `slots`, `bearer_token`, `grant` (false: not under `grant_cmd`), `down_wait_s`, `shared_messages`, `keep_step`, `reasoning_effort` (sent with every chat request to the node; unset: `"low"` on a node serving `dsv41`, nothing on any other; `""`: nothing), `window_url`/`window_up`/`window_park`/`window_retry_s` (an on-demand window engine) |
+| `nodes` | `[]` (empty) | inference node URLs; an empty list starts the daemon idle until engines are configured |
+| `node_meta."<url>"` | none | per node: `model`, `context_length`, `slots`, `bearer_token`, `grant` (false: not under `grant_cmd`), `down_wait_s`, `shared_messages`, `keep_step` (default `2048` on a node serving `dsv41`, `0` otherwise), `reasoning_effort` (sent with every chat request to the node; unset: `"low"` on a node serving `dsv41`, nothing on any other; `""`: nothing), `window_url`/`window_up`/`window_park`/`window_retry_s` (an on-demand window engine) |
+| `node_tokens` | none | bearer token per inference node, keyed by node URL; supports `file:<path>` and merges into `node_meta[url].bearer_token` at load |
 | `node_slots` | 2 | slots assumed while a node's `/health` does not say |
 | `spill_tokens` | 16384 | a thread under this may leave a full node and read its prompt again |
 | `move_threads` | on | a thread over it leaves a full node with its cache |
@@ -157,6 +171,7 @@ below explain each one; this is the list, with defaults.
 | `tool_server_tokens` | none | bearer per tool server, keyed by its base URL: sent on the manifest read and on every invocation to an endpoint under that base. `file:<path>` reads the token from a file at use (rotation without a restart). buzz-rap requires one |
 | `callback_base` | `http://<listen>` | the URL tool servers call back |
 | `operator_token`, `callback_token` | written by `init` | 16+ URL-safe characters each, different |
+| `operator_token_file`, `callback_token_file` | none | read `operator_token` / `callback_token` from external secret files (mutually exclusive with inline tokens) |
 | `max_output_tokens` | 16384 | a turn's output cap |
 | `max_context_tokens` | 0 | 0: the node's context minus `max_output_tokens` |
 | `slice_timeout_s` | 900 | one request to a node |
@@ -179,6 +194,7 @@ below explain each one; this is the list, with defaults.
 | `workspace_agent_max_mib`, `workspace_agent_max_files`, `workspace_total_max_mib`, `workspace_total_max_files`, `workspace_min_free_gib` | 256, 2000, 4096, 50000, 40 | workspace limits: per agent folder, all agents, and the free space on the data directory's disk below which writes stop |
 | `park`, `park_dir`, `park_after_s`, `park_max_gib` | on, `<data_dir>/parked`, 300, 64 | parking |
 | `expert_states_max_gib` | 32 | the backstop cap on frozen expert states |
+| `transcript_dir` | none | append-only per-thread JSONL session logs (`<transcript_dir>/<thread>.<created_ms>.jsonl`) |
 | `compact_on_start`, `backup_every_h`, `backup_keep` | on, 24, 7 | the store's upkeep |
 
 ## How a turn happens
@@ -262,7 +278,7 @@ once; a live thread past that goes first as a priority thread does. `/health` li
 `router.live` with `router.live_held_slots`, `/threads` marks live threads, and each start and end is logged.
 With `live_threads` empty nothing is reserved. A thread leaves its node only when the node is full and the thread is under `spill_tokens` (it
 reads its prompt again) or, with `move_threads`, by taking its state along: `POST /cache/export` on the old node
-streams into `POST /cache/import` on the new one (strixite with `cache-xfer = on`), then the turn runs there. A node
+streams into `POST /cache/import` on the new one (on nodes that advertise the cache routes), then the turn runs there. A node
 that refuses a connection is down until its `/health` answers; a turn that never reached it goes to another. While
 no node serving its model is up a turn waits `node_down_wait_s` (120), or the longest `down_wait_s` that
 `node_meta` gives a node of that model. A reply a node breaks off is an error the slice retries, never a
@@ -283,9 +299,10 @@ or waiting for a slot. A thread with both a wake-up and a call out is not parked
 A shorter sleep is never parked: the node still has it, and neither is a closed thread. The request the export is
 sent with is rebuilt from the store when the park fires, so a sleeper holds nothing in memory meanwhile, and an
 export that comes back shorter than the thread's last prompt (an older entry) is not kept. Before a restore the
-daemon asks the node how much of the conversation it already holds (strixite `POST /cache/probe`); a node holding
+daemon asks the node how much of the conversation it already holds (`POST /cache/probe`); a node holding
 at least what the file covers is sent nothing (`restore_skipped`), which saves up to gigabytes over the rail when a
-thread wakes on the node it slept on. Files are written under a temporary name and renamed; a turn that commits removes its thread's file,
+thread wakes on the node it slept on. Token coverage is read from `SFCX` v1 or `STRXPCCH` headers directly, or from a
+`<file>.tokens` sidecar written from `X-Cache-Tokens` for any opaque engine state format. Files are written under a temporary name and renamed; a turn that commits removes its thread's file,
 deleting a thread removes it, the hourly pass (see Experts) drops a file made under a system prompt or tool set
 no longer in use or whose thread is gone, and past `park_max_gib` (64) the least recently used go. On because the node's own disk
 tier was measured failing on the pod; a node without cache transfer answers the export with an error and nothing
@@ -308,8 +325,8 @@ happen twice (a payment, a deploy, a message) dedupes on `call_id`; reads and id
 
 **Images.** A result may carry images beside its text: MCP `{"type": "image", "data", "mimeType"}` parts or
 `image_url` parts with a `data:image/...` URL, up to four per result. The tool message says how many follow, and
-after the batch's tool messages one user message per result shows them as `image_url` parts, so a strixite node
-with vision on sees them. A remote image URL is named in the text and not sent (a node asked to fetch it could be
+after the batch's tool messages one user message per result shows them as `image_url` parts, so a vision-capable
+node sees them. A remote image URL is named in the text and not sent (a node asked to fetch it could be
 pointed anywhere). Each image counts as 1400 tokens in the estimate, not its base64 bytes, and a request shows only
 the newest `keep_images` (4) as pictures; older ones become a line saying they left the view. The line moves only at
 the view's named events (a cut, a paging batch, a refocus): between them a new image never turns an older one into a
@@ -414,7 +431,7 @@ slice. The thread is closed when nothing is left to cut, on a second overflow, w
 the window is off, or when the estimate is over the limit before anything is sent. `GET /threads/{id}` reports `window.from`, `window.cuts`, `prompt_tokens`
 (the node's count) and `live_tokens` (the estimate); the journal logs each cut with the view before and after.
 
-**Refocusing, off.** On strixite the coherence of the context matters before its size: a long thread fills with
+**Refocusing, off.** In long threads coherence matters before context size: a thread fills with
 superseded ideas and finished branches. With `compaction = true` a thread can refocus: the model writes notes
 around a focal point, and from then on those notes stand in for the conversation before them, as the model's own
 assistant turn carrying any tool calls still awaited. Three ways in: the model's `refocus` tool, the operator's
@@ -441,35 +458,36 @@ text = "The board is /data/pod/kanban.db."
 ```
 
 An expert may also be a persona: `[[steer]] vector = "villain24", scale = 6.0, layer = 24` (layer optional) names
-activation-steering vectors the nodes hold (strixite `steer-dir`). Every request of a thread born from it carries
-them as strixite's `steer`, its freeze reads it steered, and the steering is part of its version, since the nodes
-cache steered state under its own key. The expert is then the bundle of everything two threads must share to share
+activation-steering vectors held by nodes that implement `GET /steer`. Every request of a thread born from it carries
+them as `steer`, its freeze reads it steered, and the steering is part of its version, since nodes cache steered state
+under its own key. The expert is then the bundle of everything two threads must share to share
 cache: prompt bytes, tool list, steering. A node refusing the steering (no such vector) closes the thread at once
 rather than retrying. Refocus runs unsteered: its notes are stored text the thread will believe, so memory stays
 separate from voice and a later freeze of those notes bakes in no persona (the price: that one request reads the
 view without the steered cache). Steering touches every token, tool-call JSON included, so `commission_expert` does
 not steer (`commission_steer`, off): no measurement yet compares a steered goldfish's verdicts and malformed calls
 with a plain one's. With it on, a commission's scale is bounded by `max_steer_scale` (8) and its vector
-names are checked against what every up node lists (strixite `GET /steer`; the intersection, since a thread may
-run on any node, and a node that cannot list counts as holding none). Steering is a composition barrier: experts
+names are checked against what every up node lists (`GET /steer`; the intersection, since a thread may
+run on any node, and a node answering `404`/`405`/`501` counts as holding none). Steering is a composition barrier: experts
 under different steering have different cache keys and cannot be spliced. The vectors are the one durable source
-that is not in the transcript: a reader of the store cannot rebuild a steered view without the steer-dir, so the
+that is not in the transcript: a reader of the store cannot rebuild a steered view without the vector directory, so the
 vectors must be kept like the store.
 
-`steer_scope = "prefix"` steers the reading only: every request still carries the vectors, with strixite's
-`steer_scope` naming the shared prefix (system prompt + the expert's messages) as the steered span, so the nodes steer
+`steer_scope = "prefix"` steers the reading only: every request still carries the vectors, with
+`steer_scope` naming the shared prefix (system prompt + the expert's messages) as the steered span, so nodes steer
 what the expert read and nothing after it - the thread's turns and every generated token are the model's own. The
 cached expert is the steered reading; the goldfish that attends to it answers plain. It is its own version (another
 cache key), its refocus keeps the fields (the generation is plain anyway, so the view serves from cache), and a freeze
-or commission of one refuses unless every up node answers `GET /steer` with `"scope": true` - an older node would
-ignore the field and steer the whole thread. Measured on the pod reviewer: whole-thread steering past scale 2 made it
-answer without reading the card; the prefix scope exists to test whether the reading alone carries the direction.
+or commission of one refuses unless every up node answers `GET /steer` with `"scope": true` - a node without scope
+support would ignore the field and steer the whole thread. Measured on the pod reviewer: whole-thread steering past
+scale 2 made it answer without reading the card; the prefix scope exists to test whether the reading alone carries
+the direction.
 
 `model = "dsv41"` in a definition puts the expert, and every thread born from it, on the nodes serving that model.
 
-Freezing reads it once on one node and exports that node's state at the end of the acknowledgement (strixite's
-checkpoint at the start of the next user message) into `<data_dir>/experts/<name>@<hash>-<context>.kv`. strixite
-answers a turn before it caches the turn's entries, so an export is retried until the entry it returns covers the
+Freezing reads it once on one node and exports that node's state at the end of the acknowledgement (the engine's
+checkpoint at the start of the next user message) into `<data_dir>/experts/<name>@<hash>-<context>.kv`. Some servers
+answer a turn before they cache the turn's entries, so an export is retried until the entry it returns covers the
 reading (about 10 s at most); parking a thread waits for its last prompt's entry the same way. A thread
 born from it (`freefitty say "..." --expert NAME`) gets that state imported into whichever node takes its first
 turn, which then reads only its own message: on any node, after a restart, however much the expert read. The
@@ -598,27 +616,25 @@ identical re-call among 1,851 paged results. The batch trades that saving agains
 64, 6 % at 128, because a thread has to live long enough to fill a batch; 32 keeps most of the saving and pays the
 recompute once in some thirty turns.
 
-## Operating it on the pod
+## Operating it on `podcore`
 
-`deploy/freefitty.service` is a user unit for pod-control: binary in `~/.local/bin`, config and data under
-`/data/pod/freefitty`. It is an enabled unit, not a transient one, so pod-mem-guard never takes it for an idle
-stray. pod-ff (the pod's card runner) and pod-hands (the pod's RAP tool server) speak this API. They were written
-for freefinity, FreeFitty's predecessor, and keep its variable names: `/data/pod/freefitty/.env` carries
-`FREEFINITY_PORT` (this daemon's port), `BRIDGE_TOKEN` (the operator token) and `CALLBACK_TOKEN` for them, and their
-units set `FF_STACK` to that directory. pod-ff reads thread sizes and last turns from `/threads` and prunes with `DELETE`. The Isekai'd
-director rounds run on the same daemon under thread ids starting `isk-`.
+On `podcore`, `freefitty.service` is a system unit (`User=djinn`) managed by `podcore-installer`: the binary runs from
+`/pod/current/freefitty/out/bin/freefitty serve --config /etc/freefitty/freefitty.toml`, with data under
+`/pod/vol/freefitty` and secrets loaded via `operator_token_file`, `callback_token_file`, and `node_tokens`.
+`podcore`'s `[[engines]]` registry renders the `nodes`, `node_tokens`, and `node_meta` entries for every active
+`strixflerp` engine recipe. `pod-work` (the card runner), `pod-hands` (the RAP tool server), `buzz-rap`,
+`beekeeper-sync`, and `steward` speak this API. `deploy/freefitty.service` remains as a standalone user-unit template
+for single-host setups.
 
-Upgrading: build on a machine with the pod's glibc or older, copy the binary over, `install` it, and
-`systemctl --user restart freefitty`; turns already at a node finish first, and a turn still waiting for a slot
+Upgrades and restarts are operator-driven: turns already at a node finish first, and a turn still waiting for a slot
 gives up at once and re-queues as it was (no attempt counted), so a stop takes as long as the longest running turn,
-not the slice timeout. A kill is safe too: a slice commits all or nothing, so an interrupted one just runs again. Keep the
-old binary as `freefitty.bak-<stamp>`. Reading the daemon: the journal has one line per turn (`(N prompt tokens, M
-from its cache) in R s, after S s waiting for a slot`), one per cut, one per failed slice; `freefitty status` shows the nodes and
-counts; `freefitty threads` the threads with their last message kind, so a watcher sees one that stopped talking
-(`assistant_empty`, or `tool_call` with nothing pending). Dead letters are read with `freefitty dlq` and put back
-with `dlq redrive`, which also reopens a closed thread. A slice
-that panics (a poison event, a bug) is caught and counted as a failed attempt like any other, so it dead-letters at
-`max_attempts` instead of looping.
+not the slice timeout. A kill is safe too: a slice commits all or nothing, so an interrupted one just runs again.
+Reading the daemon: the journal has one line per turn (`(N prompt tokens, M from its cache) in R s, after S s waiting
+for a slot`), one per cut, one per failed slice; `freefitty status` shows the nodes and counts; `freefitty threads`
+the threads with their last message kind, so a watcher sees one that stopped talking (`assistant_empty`, or
+`tool_call` with nothing pending). Dead letters are read with `freefitty dlq` and put back with `dlq redrive`, which
+also reopens a closed thread. A slice that panics (a poison event, a bug) is caught and counted as a failed attempt
+like any other, so it dead-letters at `max_attempts` instead of looping.
 
 **Metrics and logs.** `GET /metrics` (no token, like `/health`; the daemon listens on loopback) is Prometheus text:
 `freefitty_slices_total{outcome}` (done, requeued, transient, fatal, panic), the histograms `freefitty_slice_seconds`,
@@ -649,9 +665,11 @@ checked with `sha256sum ~/.local/bin/freefitty` against the release's `SHA256SUM
 commit but no published checksum.
 
 **Secrets.** The operator and callback tokens (`operator_token`, `callback_token`: 16 or more URL-safe characters,
-and different from each other) live in `freefitty.toml` (0600) and the pod's `.env` for pod-ff and
-pod-hands. Rotating one is: write the new token in both places, restart the daemon, restart the tool servers that
-call back; nothing reloads tokens at runtime, by design, so a rotation is one visible restart.
+and different from each other) live either inline in `freefitty.toml` (0600) or in external secret files referenced by
+`operator_token_file` and `callback_token_file`; per-node bearer tokens use `node_tokens` (supporting `file:<path>`).
+Rotating operator or callback tokens is: write the new token in the daemon's secret and its callers, then restart the
+daemon and tool servers; nothing reloads operator/callback tokens at runtime, by design, so a rotation is one visible
+restart.
 
 ## Design rules
 
@@ -722,7 +740,7 @@ claim, release and `live_max` overflow; saved-state pruning and its epoch) and
   reopens with its schema; a store from a newer schema refused.
 
 `FREEFITTY_NODES=http://a:5300,http://b:5300 cargo test --test real_nodes -- --ignored` proves the cache move on two
-real strixite nodes.
+live cache-transfer-capable nodes.
 
 ## License
 

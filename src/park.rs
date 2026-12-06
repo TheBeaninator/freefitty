@@ -44,7 +44,9 @@ impl Parking {
     }
 
     pub fn forget(&self, thread: &str) {
-        let _ = std::fs::remove_file(self.path(thread));
+        let p = self.path(thread);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(tokens_path(&p));
     }
 
     /// Bytes parked now.
@@ -102,6 +104,7 @@ pub fn prune_dir(dir: &Path, max_bytes: u64, keep: &[PathBuf], what: &str, super
     let mut rest = Vec::new();
     for f in kv_files(dir).into_iter().filter(|f| !keep.contains(&f.path)) {
         if superseded(&f.path, f.written) && std::fs::remove_file(&f.path).is_ok() {
+            let _ = std::fs::remove_file(tokens_path(&f.path));
             tracing::info!("{what} {} dropped: superseded", f.path.display());
             out.superseded_bytes += f.len;
         } else {
@@ -112,6 +115,7 @@ pub fn prune_dir(dir: &Path, max_bytes: u64, keep: &[PathBuf], what: &str, super
     let mut total: u64 = rest.iter().map(|f| f.len).sum();
     for f in rest {
         if total > max_bytes && std::fs::remove_file(&f.path).is_ok() {
+            let _ = std::fs::remove_file(tokens_path(&f.path));
             tracing::warn!("{what} {} dropped: the directory is over {} GiB and it was used least recently", f.path.display(), max_bytes >> 30);
             total -= f.len;
             out.over_cap_bytes += f.len;
@@ -130,23 +134,79 @@ pub fn touch(path: &Path) {
     }
 }
 
-/// How many tokens a saved state file covers: the last entry's count (a file is one entry, or a base then its
-/// delta, in strixite's prompt cache layout: n at byte 16, state size at 24, state offset at 32 of each header).
+/// How many tokens a saved state file covers.
+///
+/// Understands:
+/// - `SFCX` v1 (`strixflerp` `dsv41-flash.strixfold-tp4` `cache_wire.zig`: 84-byte header + 32-byte MAC +
+///   `4 * ids_n` token ids + `slot_bytes` + `blocks * block_bytes`, with `positions` at bytes 24..28),
+/// - `STRXPCCH` (one entry, or a base then its delta: `n` at byte 16, state size at 24, state offset at 32),
+/// - Any opaque engine format via its `<path>.tokens` sidecar written from `X-Cache-Tokens` at export time.
 pub fn tokens_in(path: &Path) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let (mut off, mut n) = (0u64, None);
-    while off + 40 <= len {
-        let mut h = [0u8; 40];
-        f.seek(SeekFrom::Start(off)).ok()?;
-        f.read_exact(&mut h).ok()?;
-        if &h[..8] != b"STRXPCCH" { return None; }
-        let u = |a: usize| u64::from_le_bytes(h[a..a + 8].try_into().unwrap());
-        n = Some(u(16));
-        off += u(32) + u(24);
+    if let Ok(mut f) = std::fs::File::open(path) {
+        if let Ok(meta) = f.metadata() {
+            let len = meta.len();
+            if len >= 84 {
+                let mut h = [0u8; 84];
+                if f.read_exact(&mut h).is_ok() && &h[..4] == b"SFCX" {
+                    let u32le = |a: usize| u32::from_le_bytes(h[a..a + 4].try_into().unwrap());
+                    let u64le = |a: usize| u64::from_le_bytes(h[a..a + 8].try_into().unwrap());
+                    let version = u32le(4);
+                    let positions = u32le(24);
+                    let ids_n = u32le(28);
+                    let blocks = u32le(32);
+                    let slot_bytes = u64le(68);
+                    let block_bytes = u64le(76);
+                    let expected = 84u64
+                        .checked_add(32)
+                        .and_then(|v| v.checked_add(u64::from(ids_n).checked_mul(4)?))
+                        .and_then(|v| v.checked_add(slot_bytes))
+                        .and_then(|v| v.checked_add(u64::from(blocks).checked_mul(block_bytes)?));
+                    if version == 1 && expected == Some(len) && positions > 0 {
+                        return Some(u64::from(positions));
+                    }
+                    return None;
+                }
+            }
+            if len >= 40 && f.seek(SeekFrom::Start(0)).is_ok() {
+                let (mut off, mut n) = (0u64, None);
+                let mut ok = true;
+                while off + 40 <= len {
+                    let mut h = [0u8; 40];
+                    if f.seek(SeekFrom::Start(off)).is_err() || f.read_exact(&mut h).is_err() || &h[..8] != b"STRXPCCH" {
+                        ok = false;
+                        break;
+                    }
+                    let u = |a: usize| u64::from_le_bytes(h[a..a + 8].try_into().unwrap());
+                    n = Some(u(16));
+                    let step = match u(32).checked_add(u(24)) {
+                        Some(s) if s > 0 => s,
+                        _ => { ok = false; break; }
+                    };
+                    off = match off.checked_add(step) {
+                        Some(next) => next,
+                        None => { ok = false; break; }
+                    };
+                }
+                if ok && n.is_some() {
+                    return n;
+                }
+            }
+        }
     }
-    n
+    std::fs::read_to_string(tokens_path(path))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
+/// The sidecar file holding the `X-Cache-Tokens` count for an opaque saved state file.
+pub fn tokens_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".tokens");
+    PathBuf::from(s)
 }
 
 /// The temporary name a parked file is written under.
@@ -199,5 +259,49 @@ mod tests {
         let r = prune_dir(d.path(), 1 << 10, &keep, "state", |_, _| false);
         assert_eq!((r.kept, r.over_cap_bytes), (1, 1 << 10));
         assert!(!d.path().join("recent.kv").exists() && d.path().join("old-current.kv").exists());
+    }
+
+    #[test]
+    fn tokens_in_reads_sfcx_strxpcch_and_sidecar() {
+        let d = tempfile::tempdir().unwrap();
+
+        // SFCX v1 (strixflerp dsv41-flash.strixfold-tp4 cache_wire.zig)
+        let (positions, ids_n, blocks, slot_bytes, block_bytes) = (4096u32, 16u32, 2u32, 64u64, 128u64);
+        let total = 84 + 32 + (ids_n as usize) * 4 + (slot_bytes as usize) + (blocks as usize) * (block_bytes as usize);
+        let mut sfcx = vec![0u8; total];
+        sfcx[0..4].copy_from_slice(b"SFCX");
+        sfcx[4..8].copy_from_slice(&1u32.to_le_bytes());
+        sfcx[24..28].copy_from_slice(&positions.to_le_bytes());
+        sfcx[28..32].copy_from_slice(&ids_n.to_le_bytes());
+        sfcx[32..36].copy_from_slice(&blocks.to_le_bytes());
+        sfcx[68..76].copy_from_slice(&slot_bytes.to_le_bytes());
+        sfcx[76..84].copy_from_slice(&block_bytes.to_le_bytes());
+        let p_sfcx = d.path().join("a.kv");
+        std::fs::write(&p_sfcx, &sfcx).unwrap();
+        assert_eq!(tokens_in(&p_sfcx), Some(4096));
+        // truncated SFCX is rejected
+        let p_bad = d.path().join("bad.kv");
+        std::fs::write(&p_bad, &sfcx[..total - 1]).unwrap();
+        assert_eq!(tokens_in(&p_bad), None);
+
+        // STRXPCCH
+        let mut strx = vec![0u8; 4096 + 64];
+        strx[0..8].copy_from_slice(b"STRXPCCH");
+        strx[16..24].copy_from_slice(&1234u64.to_le_bytes());
+        strx[24..32].copy_from_slice(&64u64.to_le_bytes());
+        strx[32..40].copy_from_slice(&4096u64.to_le_bytes());
+        let p_strx = d.path().join("b.kv");
+        std::fs::write(&p_strx, &strx).unwrap();
+        assert_eq!(tokens_in(&p_strx), Some(1234));
+
+        // Opaque format with .tokens sidecar + prune/forget cleanup
+        let p_opaque = d.path().join("c.kv");
+        std::fs::write(&p_opaque, b"OPAQUE_STATE_BYTES").unwrap();
+        assert_eq!(tokens_in(&p_opaque), None);
+        std::fs::write(tokens_path(&p_opaque), "8192\n").unwrap();
+        assert_eq!(tokens_in(&p_opaque), Some(8192));
+        let p = Parking::new(d.path().to_owned(), 1).unwrap();
+        p.forget("c");
+        assert!(!p_opaque.exists() && !tokens_path(&p_opaque).exists());
     }
 }

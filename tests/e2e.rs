@@ -973,7 +973,7 @@ async fn a_sleeper_is_parked_and_its_state_restored_on_waking() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     for e in std::fs::read_dir(&parked).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        assert!(name.ends_with(".kv") && e.metadata().unwrap().len() == 3 << 19, "{name}: only whole copies stay");
+        assert!((name.ends_with(".kv") && e.metadata().unwrap().len() == 3 << 19) || name.ends_with(".kv.tokens"), "{name}: only whole copies stay");
     }
 
     // a node with nothing cached: nothing is parked, and nothing is restored
@@ -1151,14 +1151,27 @@ async fn a_slice_cancelled_after_its_calls_leaves_no_goldfish_or_expert_behind()
     while !h.model.bodies.lock().unwrap().iter().any(|b| b.to_string().contains("flaky rail3")) { tokio::time::sleep(Duration::from_millis(50)).await; }
     tokio::time::sleep(Duration::from_millis(500)).await;  // inside the steered commission's check now
     assert_eq!(api.post("/threads/el/cancel", json!({})).await["cancelled"], json!(true));
+    // one turn answers all three calls (a turn waits for every result of the latest one) and the fake model echoes
+    // only the result that arrived last, a commission's or the goldfish's: wait for that turn, whichever it echoes
     let mut said = Vec::new();
     while let Some(o) = api.output("el", 20).await {
         said.push(o["text"].as_str().unwrap_or("").to_owned());
-        if ["is ready", "fish("].iter().all(|w| said.iter().any(|t| t.contains(w))) { break; }
+        if said.last().is_some_and(|t| t.starts_with("done: ")) { break; }
     }
+    assert!(said.last().is_some_and(|t| t.starts_with("done: ")), "the turn that answers the three results never came: {said:?}");
     assert!(!h.model.slow_steer.load(Ordering::Relaxed), "the steering check was slowed");
-    // both freezes' results arrive (the fake model echoes the later one); both definitions were written once
-    assert!(said.iter().any(|t| t.contains("Expert ") && t.contains("is ready")), "{said:?}");
+    // what that turn was shown: both freezes' results and the goldfish's answer, each once, in the order they arrived;
+    // both definitions were written once
+    let bodies = h.model.bodies.lock().unwrap().clone();
+    let shown = bodies.iter().rev().find(|b| {
+        let m = b["messages"].as_array().unwrap();
+        m.last().unwrap()["role"] == "tool" && m.iter().any(|m| m["content"] == "flaky rail3")
+    }).expect("the elephant's turn on its results");
+    let results: Vec<&str> = shown["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert_eq!(results.iter().filter(|r| r.contains("Expert ") && r.contains("is ready")).count(), 2, "{results:?}");
+    assert_eq!(results.iter().filter(|r| r.contains("fish(")).count(), 1, "{results:?}");
+    assert!(!results.iter().any(|t| t.contains("exists already") || t.contains("Error")), "{results:?}");
     assert!(!said.iter().any(|t| t.contains("exists already") || t.contains("Error")), "{said:?}");
     let threads = api.get("/threads").await;
     let fish = threads.as_array().unwrap().iter().filter(|t| t["thread"].as_str().unwrap().starts_with("el.gf-")).count();
@@ -1358,6 +1371,44 @@ async fn a_node_that_holds_the_state_is_not_sent_it_again() {
     api.output(&t, 10).await.expect("the tool call line");
     api.output(&t, 10).await.expect("the reply after waking");
     assert_eq!(h.model.imports.lock().unwrap().len(), 2);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_holds_opaque_or_sfcx_state_is_not_sent_it_again() {
+    let mut h = harness().await;
+    h.cfg.park_after_s = 0;
+    // opaque engine state bytes (not STRXPCCH, not SFCX): X-Cache-Tokens is recorded in <file>.tokens sidecar
+    *h.model.kv.lock().unwrap() = Some(b"OPAQUE_ENGINE_STATE_PAYLOAD".to_vec());
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    h.model.probe_tokens.store(100, Ordering::Relaxed);
+    let t = api.say("sleep please", None).await["thread"].as_str().unwrap().to_owned();
+    api.output(&t, 10).await.expect("the tool call line");
+    api.output(&t, 10).await.expect("the reply after waking");
+    assert_eq!(h.model.imports.lock().unwrap().len(), 0);
+    assert_eq!(api.get("/health").await["router"]["restore_skipped"], 1);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_answering_501_on_steer_is_treated_as_no_steering() {
+    let mut h = harness().await;
+    let dir = tempfile::tempdir().unwrap();
+    h.cfg.experts_dir = Some(dir.path().to_path_buf());
+    h.cfg.commission_steer = true;
+    *h.model.steer_list.lock().unwrap() = Some(json!({"vectors": [{"name": "villain24", "layer": 24}]}));
+    // a second node that returns 501 Not Implemented on GET /steer (as strixflerp serve.flerp.http does)
+    let other_url = serve(Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok", "slots": 2, "busy_slots": 0, "queued": 0, "context_length": 262144})) }))
+        .route("/steer", get(|| async { (axum::http::StatusCode::NOT_IMPLEMENTED, Json(json!({"error": "not_served"}))) }))).await;
+    h.cfg.nodes.push(other_url);
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    api.say("commission persona501", Some("cv501")).await;
+    let out = api.output("cv501", 10).await.unwrap()["text"].as_str().unwrap().to_owned();
+    assert!(out.contains("not every node holds a steering vector named \"villain24\""), "{out}");
+    assert!(!out.contains("did not answer GET /steer"), "501 must not be treated as unreachable: {out}");
     r.shutdown().await;
 }
 
