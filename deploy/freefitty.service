@@ -3,7 +3,7 @@
 #   mkdir -p /data/pod/freefitty && cd /data/pod/freefitty && freefitty init --nodes ... --tool-servers ... --listen 127.0.0.1:8191
 #   systemctl --user daemon-reload && systemctl --user enable --now freefitty
 [Unit]
-Description=FreeFitty: durable agents on the strixite cluster
+Description=FreeFitty: durable agents on a cluster of Strix Halos
 After=network-online.target
 
 [Service]
