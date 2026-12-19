@@ -216,6 +216,23 @@ pub struct Config {
     /// A file whose contents replace the built-in refocus instruction (src/compact.md).
     #[serde(default)]
     pub compact_prompt_file: Option<PathBuf>,
+    /// Compaction artifact storage: extract transcript spans (text + inline images) into workspace files with lifecycle limits.
+    #[serde(default = "d_true")]
+    pub compact_artifacts: bool,
+    #[serde(default = "d_artifact_per_cut")]
+    pub compact_artifact_max_per_cut: usize,
+    #[serde(default = "d_artifact_max_files")]
+    pub compact_artifact_max_files: usize,
+    #[serde(default = "d_artifact_max_bytes")]
+    pub compact_artifact_max_bytes: usize,
+    #[serde(default = "d_artifact_max_images")]
+    pub compact_artifact_max_images: usize,
+    #[serde(default = "d_artifact_total_mib")]
+    pub compact_artifact_max_total_mib: u64,
+    #[serde(default = "d_artifact_ttl_days")]
+    pub compact_artifact_ttl_days: u64,
+    #[serde(default = "d_artifact_keep_gens")]
+    pub compact_artifact_keep_gens: usize,
     /// The budget window: when a thread's view would pass `window_tokens`, its oldest whole turns leave the view
     /// (they stay stored; the model gets a `recall` tool and a notice naming them) until it is under
     /// `window_trim_tokens`, and the cut then holds until the budget is crossed again. On by default: it is
@@ -343,6 +360,13 @@ fn d_down_wait() -> u64 { 120 }
 fn d_max_body() -> usize { 1 << 20 }
 fn d_reply_days() -> u64 { 4 }
 fn d_keep() -> u64 { 2 }
+fn d_artifact_per_cut() -> usize { 4 }
+fn d_artifact_max_files() -> usize { 16 }
+fn d_artifact_max_bytes() -> usize { 256 * 1024 }
+fn d_artifact_max_images() -> usize { 4 }
+fn d_artifact_total_mib() -> u64 { 16 }
+fn d_artifact_ttl_days() -> u64 { 7 }
+fn d_artifact_keep_gens() -> usize { 3 }
 fn d_summary_tokens() -> u64 { 2048 }
 fn d_scale() -> f64 { 1.3 }
 fn d_page_turns() -> u64 { 4 }

@@ -1159,6 +1159,9 @@ impl Engine {
             return Ok(Refocused::Nothing);
         }
         let mut instruction = self.compact_prompt.clone();
+        if self.cfg.compact_artifacts && self.cfg.workspace_dir.is_some() {
+            instruction.push_str(&format!("\n\nMessages being compacted (valid ARTIFACT indices): #{from}..#{}", keep_from.saturating_sub(1)));
+        }
         if let Some(f) = &focus { instruction.push_str(&format!("\n\nThe focal point to write around: {f}")); }
         let awaited: Vec<String> = meta.pending.iter().map(|p| format!("{} ({})", p.id, p.name)).collect();
         if !awaited.is_empty() { instruction.push_str(&format!("\n\nTool calls still awaiting results: {}", awaited.join(", "))); }
@@ -1217,7 +1220,13 @@ impl Engine {
         // and its standing duties, when it may have any
         let duties = meta.tools.as_deref().is_some_and(|t| t.iter().any(|n| n == crate::routines::TOOL))
             .then(|| crate::routines::duty_lines(&self.store, &self.cfg, thread));
-        let c = Compaction { from: keep_from, summary, focus, at_ms: now_ms(), summarized: keep_from - from, tokens_before: est, truncated, memory, duties };
+        let now = now_ms();
+        let agent = crate::workspace::Workspace::agent_of(&self.store, thread);
+        let compaction_gen = (meta.compactions.len() as u64) + 1;
+        let summary = crate::compact_artifacts::process_compaction_artifacts(
+            &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now,
+        );
+        let c = Compaction { from: keep_from, summary, focus, at_ms: now, summarized: keep_from - from, tokens_before: est, truncated, memory, duties };
         self.store.compact(thread, &c)?;
         tracing::info!("{thread}: refocused at {keep_from} ({} messages folded, ~{est} tokens before{})", c.summarized, if truncated { ", notes truncated" } else { "" });
         Ok(Refocused::Done(c))

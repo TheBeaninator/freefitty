@@ -22,6 +22,7 @@ pub mod router;
 pub mod store;
 pub mod window;
 pub mod workspace;
+pub mod compact_artifacts;
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
