@@ -648,7 +648,10 @@ impl Engine {
                                 events.push(wake(thread, call, due, format!("Woke up: it is now {}", call.args.get("date").and_then(|d| d.as_str()).unwrap_or(""))));
                                 meta.pending.push(call.pending());
                             }
-                            Err(e) => events.push(wake(thread, call, 0, format!("Error: {e}"))),
+                            Err(e) => {
+                                events.push(wake(thread, call, 0, format!("Error: {e}")));
+                                meta.pending.push(call.pending());
+                            }
                         }
                         reply_text.push_str(&format!("\n[Tool Call: sleep_until with arguments {}]", call.args));
                     }
@@ -1149,7 +1152,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn refocus(&self, thread: &str, meta: &ThreadMeta, view: &[Value], history: &[Value], defs: &[Value], focus: Option<String>, est: u64) -> anyhow::Result<Refocused> {
         let n = history.len() as u64;
-        let from = meta.compactions.last().map(|c| c.from).unwrap_or(0);
+        let from = meta.compactions.last().map(|c| c.from).unwrap_or(0).max(meta.window_from);
         let mut keep = self.cfg.compact_keep_messages.min(n.saturating_sub(from));
         if self.cfg.compact_at_tokens > 0 {
             while keep > 1 && tokens(&history[(n - keep) as usize..]) > self.cfg.compact_at_tokens / 2 { keep -= 1; }
