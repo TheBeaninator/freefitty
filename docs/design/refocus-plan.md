@@ -80,10 +80,11 @@ slice. The agent knows which stretch of a long log matters; the code knows how t
 6. Backward compatibility: a plain `ARTIFACT` line behaves as before; an old store without `kept` loads.
 7. Pending tool call during a plan: bridged as today.
 
-## Open questions
+## Decisions (2026-12-17; revisit with real refocus logs)
 
-1. Selector syntax: lines and chars as above; is a regex or a JSON path selector for tool results worth it, or does `R` plus `L` cover real cases?
-2. Should `KEEP` count against `compact_keep_messages` (tail) or be additive? Proposed: additive, bounded by `compact_keep_tokens`.
-3. `recall(slug, sel)` built-in, or leave reading to the workspace tool? A built-in would allow slicing an artifact again without a second file.
-4. Interplay with `window` trimming (`recall` there): kept ranges inside a trimmed window should count as live or as candidates for trimming?
-5. Defaults for `compact_keep_tokens`: `compact_at_tokens / 4` is a guess, to be set from real refocus logs (the refocus does not log token use today).
+1. Selectors: `L` (lines), `C` (chars) and `R` (tool result text) only. A regex or JSON-path selector waits for a real case.
+2. `KEEP` is additive to the `compact_keep_messages` tail, bounded by `compact_keep_tokens`.
+3. No built-in `recall(slug, sel)`: the workspace read tool reads saved artifacts; no new tool surface.
+4. Kept spans are live messages; window trimming treats the whole assembled view as usual.
+5. Defaults: `compact_keep_tokens = compact_at_tokens / 4`, `compact_max_directives = 16`. Per-refocus token-usage logging is part of the build so the
+   defaults can be tuned from data.
