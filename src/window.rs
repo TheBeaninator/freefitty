@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(stubs.len(), 1);
         assert_eq!(stubs[0]["function"]["name"], "echo");
         assert!(orphan_calls(&h, 1, &[]).is_empty(), "the call is in the tail");
-        let p = PendingCall { id: "c9".into(), name: "sleep".into(), provider_call_id: None, arguments: String::new() };
+        let p = PendingCall { id: "c9".into(), name: "sleep".into(), provider_call_id: None, arguments: String::new(), created_ms: 0, external_rap: false };
         let stubs = orphan_calls(&h, 4, &[p]);
         assert_eq!(stubs.len(), 1);
         assert_eq!(stubs[0]["function"]["name"], "sleep");

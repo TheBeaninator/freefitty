@@ -686,6 +686,7 @@ impl Engine {
                                 meta.handoffs_recent.push(now);
                                 if let Value::Object(m) = &mut args { m.insert("_hops".into(), json!(meta.hops + 1)); }
                             }
+                            let is_external = !tool.endpoint.starts_with("local:");
                             invocations.push(Invocation {
                                 call: call.id.clone(),
                                 thread: thread.to_owned(),
@@ -695,7 +696,7 @@ impl Engine {
                                 created_ms: 0,
                                 next_ms: 0,
                             });
-                            meta.pending.push(call.pending());
+                            meta.pending.push(call.pending_with_rap(is_external));
                             reply_text.push_str(&format!("\n[Tool Call: {name} with arguments {}]", call.args));
                         }
                         None => match self.experts.tool(name).await.filter(|_| allowed.contains(name)) {
@@ -1256,7 +1257,18 @@ impl Call {
     }
 
     fn pending(&self) -> PendingCall {
-        PendingCall { id: self.id.clone(), name: self.name.clone(), provider_call_id: self.provider_call_id.clone(), arguments: self.args.to_string() }
+        self.pending_with_rap(false)
+    }
+
+    fn pending_with_rap(&self, external_rap: bool) -> PendingCall {
+        PendingCall {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider_call_id: self.provider_call_id.clone(),
+            arguments: self.args.to_string(),
+            created_ms: now_ms(),
+            external_rap,
+        }
     }
 }
 
@@ -1548,8 +1560,8 @@ mod tests {
             json!({"role": "user", "content": "b"}),
         ];
         let pending = vec![
-            PendingCall { id: "x-0".into(), name: "run".into(), provider_call_id: Some("p1".into()), arguments: "{}".into() },
-            PendingCall { id: "y-0".into(), name: "echo".into(), provider_call_id: None, arguments: "{\"t\":1}".into() },
+            PendingCall { id: "x-0".into(), name: "run".into(), provider_call_id: Some("p1".into()), arguments: "{}".into(), created_ms: 0, external_rap: true },
+            PendingCall { id: "y-0".into(), name: "echo".into(), provider_call_id: None, arguments: "{\"t\":1}".into(), created_ms: 0, external_rap: true },
         ];
         let mut meta = ThreadMeta::default();
         assert_eq!(live_view(&prefix, &meta, &history, &pending, 0).len(), 4);

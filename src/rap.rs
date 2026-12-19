@@ -359,8 +359,76 @@ impl Dispatcher {
                 if inv.next_ms > now { continue; }   // backing off after a failure; the 30 s tick returns to it
                 self.post(inv).await;
             }
+            self.sweep_orphaned_pending(crate::store::now_ms());
             let _ = tokio::time::timeout(Duration::from_secs(30), self.notify.notified()).await;
         }
+    }
+
+    /// Reap accepted-but-never-answered external RAP tool calls whose tool server never posted a callback.
+    /// Leaves active invocations, already-queued results, internal timers/goldfish, and subscriptions untouched.
+    pub fn sweep_orphaned_pending(&self, now: u64) -> usize {
+        if self.cfg.pending_tool_timeout_s == 0 && self.cfg.pending_job_timeout_s == 0 {
+            return 0;
+        }
+        let active_invs: std::collections::HashSet<String> = match self.store.invocations() {
+            Ok(v) => v.into_iter().map(|i| i.call).collect(),
+            Err(e) => { tracing::error!("orphan-sweep invocations: {e}"); return 0; }
+        };
+        let queued_results: std::collections::HashSet<String> = match self.store.events() {
+            Ok(v) => v.into_iter().filter_map(|(_, e)| match e.kind {
+                EventKind::ToolResult { call, .. } => Some(call),
+                _ => None,
+            }).collect(),
+            Err(e) => { tracing::error!("orphan-sweep events: {e}"); return 0; }
+        };
+        let threads = match self.store.threads() {
+            Ok(t) => t,
+            Err(e) => { tracing::error!("orphan-sweep threads: {e}"); return 0; }
+        };
+        let mut reaped = 0usize;
+        for (thread, meta) in threads {
+            if meta.closed.is_some() || meta.pending.is_empty() { continue; }
+            for p in &meta.pending {
+                // Only reap external HTTP RAP tool calls (or legacy records with created_ms == 0 whose name is not internal).
+                let is_internal_name = matches!(
+                    p.name.as_str(),
+                    EXPERTS | GOLDFISH | COMMISSION | RECALL | SLEEP | SLEEP_UNTIL | SLEEP_UNTIL_EVENT | REFOCUS
+                ) || p.name == crate::routines::HAND_OFF;
+                if is_internal_name || p.name.contains("subscribe") { continue; }
+                if p.created_ms > 0 && !p.external_rap { continue; }
+                if active_invs.contains(&p.id) || queued_results.contains(&p.id) { continue; }
+                let timeout_s = if matches!(p.name.as_str(), "run" | "wait_for") {
+                    self.cfg.pending_job_timeout_s
+                } else {
+                    self.cfg.pending_tool_timeout_s
+                };
+                if timeout_s == 0 { continue; }
+                let origin = if p.created_ms > 0 { p.created_ms } else { meta.updated_ms };
+                if origin == 0 || now.saturating_sub(origin) < timeout_s.saturating_mul(1000) { continue; }
+                let age_s = now.saturating_sub(origin) / 1000;
+                tracing::warn!("{thread}: pending tool call {} ({}) orphaned for {age_s}s (limit {timeout_s}s); injecting timeout error", p.id, p.name);
+                let ev = Event {
+                    id: format!("orphan-timeout-{}", p.id),
+                    thread: thread.clone(),
+                    due_ms: 0,
+                    created_ms: 0,
+                    attempts: 0,
+                    kind: EventKind::ToolResult {
+                        call: p.id.clone(),
+                        provider_call_id: p.provider_call_id.clone(),
+                        text: format!(
+                            "Error: tool call '{}' ({}) timed out after {age_s}s with no callback result from the tool server (orphaned invocation). You may retry or check the tool server.",
+                            p.name, p.id
+                        ),
+                        images: vec![],
+                    },
+                };
+                if (self.on_result)(ev) != Delivered::Later {
+                    reaped += 1;
+                }
+            }
+        }
+        reaped
     }
 
     /// A call FreeFitty answers itself: run it, queue its result, then drop the invocation. A crash between the run
@@ -539,6 +607,46 @@ pub fn short_hash(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn orphan_sweep_reaps_stale_external_rap_and_spares_internal_or_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path(), false).unwrap());
+        let mut cfg = Config::default();
+        cfg.pending_tool_timeout_s = 180;
+        cfg.pending_job_timeout_s = 3600;
+        let now = 10_000_000u64;
+        let mut meta = crate::store::ThreadMeta::default();
+        meta.updated_ms = now - 500_000;
+        meta.pending = vec![
+            crate::store::PendingCall { id: "stale-probe".into(), name: "unit_journal".into(), provider_call_id: Some("p1".into()), arguments: "{}".into(), created_ms: now - 200_000, external_rap: true },
+            crate::store::PendingCall { id: "fresh-probe".into(), name: "unit_journal".into(), provider_call_id: None, arguments: "{}".into(), created_ms: now - 30_000, external_rap: true },
+            crate::store::PendingCall { id: "long-job".into(), name: "run".into(), provider_call_id: None, arguments: "{}".into(), created_ms: now - 600_000, external_rap: true },
+            crate::store::PendingCall { id: "sub-1".into(), name: "buzz_subscribe".into(), provider_call_id: None, arguments: "{}".into(), created_ms: now - 900_000, external_rap: true },
+            crate::store::PendingCall { id: "sleep-1".into(), name: "sleep".into(), provider_call_id: None, arguments: "{}".into(), created_ms: now - 900_000, external_rap: false },
+        ];
+        store.new_thread("t-orphan", &meta).unwrap();
+
+        let delivered: Arc<std::sync::Mutex<Vec<Event>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d_clone = delivered.clone();
+        let disp = Dispatcher::new(store.clone(), cfg, None, Box::new(move |ev| {
+            d_clone.lock().unwrap().push(ev);
+            Delivered::Stored
+        }));
+        let n = disp.sweep_orphaned_pending(now);
+        assert_eq!(n, 1);
+        let evs = delivered.lock().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].id, "orphan-timeout-stale-probe");
+        assert_eq!(evs[0].thread, "t-orphan");
+        match &evs[0].kind {
+            EventKind::ToolResult { call, text, .. } => {
+                assert_eq!(call, "stale-probe");
+                assert!(text.contains("timed out"));
+            }
+            other => panic!("unexpected event kind: {other:?}"),
+        }
+    }
+
     #[test]
     fn bearer_for_picks_the_longest_base_and_reads_token_files() {
         let dir = std::env::temp_dir().join(format!("ff-bearer-{}", std::process::id()));

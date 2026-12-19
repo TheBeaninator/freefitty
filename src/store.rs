@@ -91,6 +91,12 @@ pub struct PendingCall {
     /// The arguments JSON the model wrote, so the call can be shown again after a compaction.
     #[serde(default)]
     pub arguments: String,
+    /// Wall-clock ms when this call was queued (0 on legacy records).
+    #[serde(default)]
+    pub created_ms: u64,
+    /// True when dispatched to an external HTTP RAP tool server (not sleep/goldfish/local).
+    #[serde(default)]
+    pub external_rap: bool,
 }
 
 /// One refocus: from here on the model sees `summary` in place of the history before `from`.

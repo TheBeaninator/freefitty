@@ -213,6 +213,12 @@ pub struct Config {
     /// Cap on the notes the model writes.
     #[serde(default = "d_summary_tokens")]
     pub compact_summary_tokens: u64,
+    /// Seconds before an accepted-but-unanswered external RAP tool call is failed as orphaned (0 = disabled).
+    #[serde(default = "d_pending_tool_timeout_s")]
+    pub pending_tool_timeout_s: u64,
+    /// Seconds before an accepted-but-unanswered long job tool call (run/wait_for) is failed as orphaned (0 = disabled).
+    #[serde(default = "d_pending_job_timeout_s")]
+    pub pending_job_timeout_s: u64,
     /// A file whose contents replace the built-in refocus instruction (src/compact.md).
     #[serde(default)]
     pub compact_prompt_file: Option<PathBuf>,
@@ -368,6 +374,8 @@ fn d_artifact_total_mib() -> u64 { 16 }
 fn d_artifact_ttl_days() -> u64 { 7 }
 fn d_artifact_keep_gens() -> usize { 3 }
 fn d_summary_tokens() -> u64 { 2048 }
+fn d_pending_tool_timeout_s() -> u64 { 180 }
+fn d_pending_job_timeout_s() -> u64 { 3600 }
 fn d_scale() -> f64 { 1.3 }
 fn d_page_turns() -> u64 { 4 }
 fn d_page_min() -> u64 { 500 }
