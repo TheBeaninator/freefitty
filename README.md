@@ -153,9 +153,10 @@ The sections below explain each one; this is the list, with defaults.
 | `data_dir` | `data` | store, parked and frozen states, backups, instructions |
 | `model` | `qwen3.8-flash-next` | the model a thread runs on unless its expert names another, and every node's unless `node_meta` says |
 | `nodes` | `[]` (empty) | inference node URLs; an empty list starts the daemon idle until engines are configured |
-| `node_meta."<url>"` | none | per node: `model`, `context_length`, `slots`, `bearer_token`, `grant` (false: not under `grant_cmd`), `down_wait_s`, `shared_messages`, `keep_step` (default `2048` on a node serving `dsv41`, `0` otherwise), `reasoning_effort` (sent with every chat request to the node; unset: `"low"` on a node serving `dsv41`, nothing on any other; `""`: nothing), `window_url`/`window_up`/`window_park`/`window_retry_s` (an on-demand window engine) |
+| `node_meta."<url>"` | none | per node: `model`, `context_length`, `slots`, `reserve_slots` (per-node override), `bearer_token`, `grant` (false: not under `grant_cmd`), `down_wait_s` (pause duration when the sole node for a model is restarting/down), `shared_messages`, `keep_step` (default `2048` on a node serving `dsv41`, `0` otherwise), `reasoning_effort` (sent with every chat request to the node; unset: `"low"` on a node serving `dsv41`, nothing on any other; `""`: nothing; on `qwen4` strixite nodes maps to greedy `temperature = 0` and effort-scaled `max_thinking_tokens`), `compact_reasoning_tokens` / `compact_keep_tokens` (per-node refocus overrides), `window_url`/`window_up`/`window_park`/`window_retry_s` (an on-demand window engine) |
 | `node_tokens` | none | bearer token per inference node, keyed by node URL; supports `file:<path>` and merges into `node_meta[url].bearer_token` at load |
 | `node_slots` | 2 | slots assumed while a node's `/health` does not say |
+| `reserve_slots` | 0 | slots kept free on every node for clients outside FreeFitty (overridable per node in `node_meta`) |
 | `spill_tokens` | 16384 | a thread under this may leave a full node and read its prompt again |
 | `move_threads` | on | a thread over it leaves a full node with its cache |
 | `newcomer_wait_s` | 30 | how long home-waiters keep a freed slot from a new thread |
@@ -179,11 +180,12 @@ The sections below explain each one; this is the list, with defaults.
 | `max_body_bytes` | 1 MiB | the largest request body |
 | `reply_retention_days` | 4 | uncollected replies; processed ids are kept four times as long |
 | `system_prompt_file`, `system_prompt_extra`, `system_prompt_commands` | built-in, none, none | the system prompt |
-| `window`, `window_tokens`, `window_trim_tokens` | on, derived, 5/8 of the budget | the budget window |
+| `window`, `window_tokens`, `window_trim_tokens`, `append_only_recall` | on, derived, 5/8 of the budget, off | the budget window (`append_only_recall` returns recalled content in the current turn instead of rewriting older history, preserving the KV prefix) |
 | `keep_images` | 4 | images shown as pictures |
 | `page_results_after_turns`, `page_results_min_bytes`, `page_results_batch` | 4, 500, 32 | paging old tool results |
 | `est_scale_default` | 1.3 | tokens per bytes/4 before a node has counted |
-| `compaction`, `compact_at_tokens`, `compact_keep_messages`, `compact_summary_tokens`, `compact_reasoning_tokens`, `compact_prompt_file` | off, 0 (off), 2, 2048, built-in | refocusing |
+| `compaction`, `compact_at_tokens`, `compact_keep_messages`, `compact_keep_tokens`, `compact_summary_tokens`, `compact_reasoning_tokens`, `compact_max_directives`, `compact_artifacts`, `compact_prompt_file` | off, 0 (off), 2, 0 (derived: `compact_at_tokens / 4` or `8192`), 2048, 8192, 16, on, built-in | refocusing with `KEEP`/`SLICE`/`DROP` plan directives, survival-ordered kept anchors, and transcript-only compaction artifact storage |
+| `inline_rap`, `inline_rap_rounds`, `pending_tool_timeout_s`, `pending_job_timeout_s` | on, 8, 180, 3600 | synchronous `200 OK` inline RAP fast-path rounds per slice, and orphan pending-tool / long-job reaper timeouts |
 | `experts_dir`, `warm_on_start` | none, none | expert definitions, and the ones put into every node at boot |
 | `commission_steer`, `max_steer_scale` | off, 8 | whether a commissioned expert may steer, and how hard |
 | `read_roots` | none | where paths a model names may be read |
@@ -219,16 +221,15 @@ request to a node; a turn queued behind other threads waits for its slot as long
 their own thread's running slice) and on the turn's log line. On SIGTERM nothing new starts and running slices finish;
 give the unit `TimeoutStopSec` at least `slice_timeout_s`. If the scheduler or the server ever ends on its own the
 process exits with status 3, so systemd restarts a whole daemon rather than leaving one that answers `/health` and
-takes no work. A slice that panics releases its thread. A context overflow the window cannot fix, or a node
-refusing a thread's steering, dead-letters at once and closes the thread rather than retrying.
+takes no work. A slice that panics releases its thread. A context overflow (`400 context_length_exceeded`) calibrates the token estimator and triggers in-place emergency context fitting (compaction refocus, emergency tool-result paging, or a window cut) before retrying; only an unrecoverable overflow or a node refusing a thread's steering dead-letters at once and closes the thread rather than retrying.
 
 **Slice.** The events become messages: a person's text, a tool's result, a wake-up (a tool result for the sleep
 call). The model answers once, with the built-in tools (`sleep`, `sleep_until`, `sleep_until_event_or_input`,
 `experts`, `goldfish`, `commission_expert`, `recall` when the window is on, `refocus` when compaction is on) and every
 tool the RAP servers offer (a sleep is capped at 366 days). Text becomes a reply; each tool
-call becomes a wake-up event or a RAP invocation; the thread records its pending calls. Every real tool is
-asynchronous, so a turn with tool calls ends the slice; `recall` and a tool that does not exist are answered within
-the slice, up to three rounds. A stored tool message names its call by the id the assistant message carries.
+call becomes a wake-up event or a RAP invocation; the thread records its pending calls. RAP servers may answer
+synchronously with `200 OK` (inline fast-path, up to `inline_rap_rounds` rounds) or asynchronously via callback (`202 Accepted`); `recall` and unknown
+tools are answered within the slice (up to three rounds), and leaked raw DSML tool-call markup is recovered or retried in-slice. A stored tool message names its call by the id the assistant message carries.
 Reasoning content is dropped before storing. Tool-call arguments a model JSON-encoded twice, or wrote as a bare
 value, are repaired before storing, since a node refuses to render a thread with such a call in it. A reply cut
 off at the output limit with no whole tool call in it gets a note and the slice goes on, at most twice.
