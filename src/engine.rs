@@ -909,6 +909,7 @@ impl Engine {
         if let Some(e) = meta.expert.as_ref().and_then(|k| self.store.expert(k).ok().flatten()) {
             crate::experts::steer_into(body, &e);
             crate::experts::shared_into(body, &e, self.cfg.takes_shared_messages(&self.model_of(meta)));
+            crate::experts::effort_into(body, &e);
         }
     }
 

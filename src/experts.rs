@@ -67,6 +67,9 @@ struct Definition {
     /// The model the expert and its threads run on; unset = the config's `model`.
     #[serde(default)]
     model: Option<String>,
+    /// Per-expert `reasoning_effort` ("low", "medium", "high", or "" to suppress node defaults).
+    #[serde(default)]
+    reasoning_effort: Option<String>,
     /// A tool this expert answers (see the module docs).
     #[serde(default)]
     tool: Option<ToolSpec>,
@@ -133,6 +136,13 @@ pub fn shared_into(body: &mut Value, e: &Expert, on: bool) {
     if on { body["shared_messages"] = json!(1 + e.messages.len()); }
 }
 
+/// Apply an expert's `reasoning_effort` override onto a chat request body ("" suppresses node defaults in Config::served).
+pub fn effort_into(body: &mut Value, e: &Expert) {
+    if let Some(effort) = e.reasoning_effort.as_deref() {
+        body["reasoning_effort"] = json!(effort);
+    }
+}
+
 /// One steering vector of an expert, by its name in the nodes' steer-dir.
 #[derive(Deserialize, serde::Serialize, Clone, Debug)]
 pub struct Steer {
@@ -166,7 +176,7 @@ pub fn name_ok(n: &str) -> bool {
 /// The expert's two messages from its documents: byte-identical for the same documents in the same order. Its
 /// tool list is part of its identity (the definitions render before it), so it is in the hash when set.
 #[allow(clippy::too_many_arguments)]
-fn build(name: &str, description: &str, ack: &str, docs: &[(Option<String>, String)], tools: Option<Vec<String>>, steer: Option<Value>, steer_scope: Option<String>, model: Option<String>) -> Expert {
+fn build(name: &str, description: &str, ack: &str, docs: &[(Option<String>, String)], tools: Option<Vec<String>>, steer: Option<Value>, steer_scope: Option<String>, model: Option<String>, reasoning_effort: Option<String>) -> Expert {
     let mut body = format!("<expert name=\"{name}\">\n");
     for (path, text) in docs {
         match path {
@@ -182,8 +192,9 @@ fn build(name: &str, description: &str, ack: &str, docs: &[(Option<String>, Stri
     if let Some(s) = &steer { hashed.push_str(&format!("\u{0}steer={s}")); }
     if let Some(sc) = &steer_scope { hashed.push_str(&format!("\u{0}steer_scope={sc}")); }
     if let Some(m) = &model { hashed.push_str(&format!("\u{0}model={m}")); }
+    if let Some(re) = &reasoning_effort { hashed.push_str(&format!("\u{0}reasoning_effort={re}")); }
     let hash = rap::short_hash(&hashed);
-    Expert { name: name.to_owned(), hash, description: description.to_owned(), messages, bytes, loaded_ms: now_ms(), tools, steer, steer_scope, model }
+    Expert { name: name.to_owned(), hash, description: description.to_owned(), messages, bytes, loaded_ms: now_ms(), tools, steer, steer_scope, model, reasoning_effort }
 }
 
 /// Read a definition's documents: (path, text) pairs, each file at most `max_file` bytes.
@@ -214,7 +225,7 @@ pub fn commission(cfg: &Config, name: &str, description: &str, ack: Option<&str>
     let docs = read_docs(reads, 1 << 20)?;
     let ack = ack.map(str::to_owned).unwrap_or_else(default_ack);
     let scope = steer_scope_of(steer_scope, &steer)?;
-    let e = build(name, description, &ack, &docs, Some(tools.clone()), steer_field(&steer), scope.clone(), None);
+    let e = build(name, description, &ack, &docs, Some(tools.clone()), steer_field(&steer), scope.clone(), None, None);
     let mut definition = None;
     if let Some(dir) = &cfg.experts_dir {
         let path = dir.join(format!("{name}.toml"));
@@ -245,12 +256,12 @@ fn load_file(path: &std::path::Path) -> Result<(Expert, Option<ToolSpec>)> {
         if rap::is_builtin(&t.name) { bail!("{}: {} is a built-in tool", path.display(), t.name); }
         if t.parameters.get("type").and_then(|x| x.as_str()) != Some("object") { bail!("{}: tool parameters must be a JSON schema of type object", path.display()); }
     }
-    Ok((build(&name, &def.description, &def.ack, &docs, def.tools, steer_field(&def.steer), scope, def.model), def.tool))
+    Ok((build(&name, &def.description, &def.ack, &docs, def.tools, steer_field(&def.steer), scope, def.model, def.reasoning_effort), def.tool))
 }
 
 /// An expert whose reading is a thread's focal point: its latest refocus notes.
 pub fn from_notes(name: &str, description: &str, thread: &str, notes: &str) -> Expert {
-    build(name, description, "I hold this understanding and will continue from it.", &[(Some(format!("notes-of-thread-{thread}")), notes.to_owned())], None, None, None, None)
+    build(name, description, "I hold this understanding and will continue from it.", &[(Some(format!("notes-of-thread-{thread}")), notes.to_owned())], None, None, None, None, None)
 }
 
 /// What renders before an expert's messages: the system prompt and the tool definitions.
@@ -512,5 +523,29 @@ mod tests {
         assert!(format!("{:#}", load_file(&file("b", "name = \"goldfish\"\ndescription = \"d\"\n")).unwrap_err()).contains("built-in"));
         assert!(load_file(&file("c", "name = \"x\"\ndescription = \"d\"\nparameters = { type = \"string\" }\n")).is_err());
         assert!(load_file(&file("d", "name = \"a.b\"\ndescription = \"d\"\n")).is_err());
+    }
+
+    #[test]
+    fn expert_reasoning_effort_populates_body_and_empty_suppresses_node_default() {
+        let e_high = build("rev", "d", "ok", &[(None, "doc".into())], None, None, None, None, Some("high".into()));
+        let e_off = build("fast", "d", "ok", &[(None, "doc".into())], None, None, None, None, Some("".into()));
+        let e_none = build("def", "d", "ok", &[(None, "doc".into())], None, None, None, None, None);
+        let cfg: Config = toml::from_str(r#"
+            nodes = ["http://dsv:1"]
+            [node_meta."http://dsv:1"]
+            model = "dsv41"
+        "#).unwrap();
+
+        let mut b1 = json!({"model": "dsv41", "messages": []});
+        effort_into(&mut b1, &e_high);
+        assert_eq!(cfg.served("http://dsv:1", &b1)["reasoning_effort"], "high");
+
+        let mut b2 = json!({"model": "dsv41", "messages": []});
+        effort_into(&mut b2, &e_off);
+        assert!(cfg.served("http://dsv:1", &b2).get("reasoning_effort").is_none(), "empty expert reasoning_effort must suppress node default");
+
+        let mut b3 = json!({"model": "dsv41", "messages": []});
+        effort_into(&mut b3, &e_none);
+        assert_eq!(cfg.served("http://dsv:1", &b3)["reasoning_effort"], "low", "unset expert falls back to node default");
     }
 }

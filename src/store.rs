@@ -156,6 +156,9 @@ pub struct Expert {
     /// Part of its version: another model reads the same documents into another state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Per-expert `reasoning_effort` override ("low", "medium", "high", or "" to suppress node defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

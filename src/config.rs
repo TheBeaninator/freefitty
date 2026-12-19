@@ -495,8 +495,16 @@ impl Config {
         }
     }
 
-    /// A chat request as `node` is sent it: with the node's `reasoning_effort`, unless the request names its own.
+    /// A chat request as `node` is sent it: with the node's `reasoning_effort`, unless the request names its own
+    /// ("" on the request explicitly suppresses the node's default and is stripped before sending).
     pub fn served<'a>(&self, node: &str, body: &'a serde_json::Value) -> std::borrow::Cow<'a, serde_json::Value> {
+        if body.get("reasoning_effort").and_then(|v| v.as_str()) == Some("") {
+            let mut b = body.clone();
+            if let Some(m) = b.as_object_mut() {
+                m.remove("reasoning_effort");
+            }
+            return std::borrow::Cow::Owned(b);
+        }
         match self.reasoning_effort(node) {
             Some(e) if body.get("reasoning_effort").is_none() => {
                 let mut b = body.clone();
