@@ -305,6 +305,19 @@ impl Router {
     }
 
     /// The thread is deleted or closed: it is live no more and its slot returns to the others.
+    /// Extend an already-active live reservation while the thread is still executing tool turns for a person,
+    /// without re-activating an expired reservation.
+    pub fn extend_live_if_active(&self, thread: &str) -> bool {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(self.cfg.live_idle_s);
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = live.iter_mut().find(|l| l.thread == thread && now < l.until) {
+            l.until = until;
+            return true;
+        }
+        false
+    }
+
     pub fn end_live(&self, thread: &str) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let before = live.len();
@@ -1452,5 +1465,21 @@ mod tests {
         assert!(c.check().is_err());
         c.node_meta.get_mut("http://w:2").unwrap().model = Some("orn".into());
         assert!(c.window_for("orn").is_some() && c.window_for(&c.model.clone()).is_none());
+    }
+
+    #[tokio::test]
+    async fn extend_live_if_active_renews_only_currently_live_threads() {
+        let mut cfg = Config::default();
+        cfg.live_threads = vec!["agent-*".into()];
+        cfg.live_idle_s = 60;
+        cfg.nodes = vec!["http://n1:1".into()];
+        let mut tasks = vec![];
+        let r = Router::new(&cfg, &mut tasks);
+        assert!(!r.extend_live_if_active("agent-cubey"), "untracked thread must not become live");
+        assert!(r.touch_live("agent-cubey", None, &cfg.model));
+        assert!(r.extend_live_if_active("agent-cubey"), "active live thread extends cleanly");
+        r.end_live("agent-cubey");
+        assert!(!r.extend_live_if_active("agent-cubey"), "ended thread must not re-activate");
+        for t in tasks { t.abort(); }
     }
 }

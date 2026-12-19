@@ -900,7 +900,7 @@ impl Engine {
             return Ok(Outcome::Done);
         }
         for c in commissions { self.register(c).await; }
-        if closed { self.router.end_live(thread); }
+        if closed { self.router.end_live(thread); } else if out { self.router.extend_live_if_active(thread); }
         if let Some(p) = &self.parking {
             // the node's cache is newer than any parked copy from here on, including one whose write began
             // before this slice and ended during it
