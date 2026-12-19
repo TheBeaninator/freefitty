@@ -361,6 +361,8 @@ fn d_data_dir() -> PathBuf { PathBuf::from("data") }
 fn d_model() -> String { "qwen3.8-flash-next".into() }
 /// The model id of DeepSeek V4.1 Flash as StrixFold serves it: its nodes are sent `reasoning_effort` "low" by default.
 pub const DSV41: &str = "dsv41";
+/// Model-id prefix for Qwen4 strixite nodes (greedy temp=0 + effort-mapped max_thinking_tokens defaults).
+pub const QWEN4_PREFIX: &str = "qwen4";
 fn d_slots() -> u32 { 2 }
 fn d_spill() -> u64 { 16_384 }
 fn d_true() -> bool { true }
@@ -446,6 +448,15 @@ pub struct NodeMeta {
     /// thread made one call in 293 turns, and the same turn replayed with `reasoning_effort` "low" went on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Default sampling temperature sent to this node when the request omits one (unset: 0.0 on qwen4 nodes, none on others).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Per-node `max_thinking_tokens` for `reasoning_effort = "low"` (or unset effort on qwen4; default 256 on qwen4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_thinking_tokens: Option<u64>,
+    /// Per-node `max_thinking_tokens` for `reasoning_effort = "medium"` (default 640 on qwen4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium_thinking_tokens: Option<u64>,
     /// Per-node/per-model override for `compact_reasoning_tokens` (unset: global `compact_reasoning_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_reasoning_tokens: Option<u64>,
@@ -509,24 +520,82 @@ impl Config {
         }
     }
 
-    /// A chat request as `node` is sent it: with the node's `reasoning_effort`, unless the request names its own
-    /// ("" on the request explicitly suppresses the node's default and is stripped before sending).
+    pub fn is_qwen4(&self, node: &str) -> bool {
+        self.node_model(node).starts_with(QWEN4_PREFIX)
+    }
+
+    /// Default sampling temperature for `node`: explicit `node_meta.temperature`, else 0.0 on qwen4 nodes.
+    pub fn temperature(&self, node: &str) -> Option<f64> {
+        self.node_meta
+            .get(node)
+            .and_then(|m| m.temperature)
+            .or_else(|| self.is_qwen4(node).then_some(0.0))
+    }
+
+    /// Per-request `max_thinking_tokens` budget for `node` given the effective `reasoning_effort`.
+    pub fn max_thinking_tokens_for(&self, node: &str, effort: Option<&str>) -> Option<u64> {
+        let m = self.node_meta.get(node);
+        match effort {
+            Some("none") | Some("high") | Some("") => None,
+            Some("medium") => m
+                .and_then(|m| m.medium_thinking_tokens)
+                .or_else(|| self.is_qwen4(node).then_some(640)),
+            Some("low") | None => m
+                .and_then(|m| m.low_thinking_tokens)
+                .or_else(|| self.is_qwen4(node).then_some(256)),
+            _ => None,
+        }
+    }
+
+    /// A chat request as `node` is sent it: with the node's `reasoning_effort`, greedy `temperature`, and
+    /// effort-mapped `max_thinking_tokens` (strixite), unless the request names its own
+    /// ("" on `reasoning_effort` explicitly suppresses the node's default and is stripped before sending).
     pub fn served<'a>(&self, node: &str, body: &'a serde_json::Value) -> std::borrow::Cow<'a, serde_json::Value> {
-        if body.get("reasoning_effort").and_then(|v| v.as_str()) == Some("") {
-            let mut b = body.clone();
+        let suppressed = body.get("reasoning_effort").and_then(|v| v.as_str()) == Some("");
+        let add_effort = if suppressed {
+            None
+        } else if body.get("reasoning_effort").is_none() {
+            self.reasoning_effort(node)
+        } else {
+            None
+        };
+        let add_temp = if body.get("temperature").is_none() {
+            self.temperature(node)
+        } else {
+            None
+        };
+        let has_explicit_thinking = body.get("max_thinking_tokens").is_some()
+            || body.get("thinking").is_some()
+            || body.get("reasoning").is_some()
+            || body.get("enable_thinking").is_some();
+        let eff = if suppressed {
+            Some("")
+        } else {
+            body.get("reasoning_effort").and_then(|v| v.as_str()).or(add_effort)
+        };
+        let add_budget = if suppressed || has_explicit_thinking {
+            None
+        } else {
+            self.max_thinking_tokens_for(node, eff)
+        };
+        if !suppressed && add_effort.is_none() && add_temp.is_none() && add_budget.is_none() {
+            return std::borrow::Cow::Borrowed(body);
+        }
+        let mut b = body.clone();
+        if suppressed {
             if let Some(m) = b.as_object_mut() {
                 m.remove("reasoning_effort");
             }
-            return std::borrow::Cow::Owned(b);
+        } else if let Some(e) = add_effort {
+            b["reasoning_effort"] = e.into();
         }
-        match self.reasoning_effort(node) {
-            Some(e) if body.get("reasoning_effort").is_none() => {
-                let mut b = body.clone();
-                b["reasoning_effort"] = e.into();
-                std::borrow::Cow::Owned(b)
-            }
-            _ => std::borrow::Cow::Borrowed(body),
+        if let Some(t) = add_temp {
+            b["temperature"] = serde_json::json!(t);
         }
+        if let Some(budget) = add_budget {
+            b["max_thinking_tokens"] = serde_json::json!(budget);
+        }
+        std::borrow::Cow::Owned(b)
     }
 
     /// The model a node serves: its `node_meta` model, else `model`.
@@ -1028,5 +1097,63 @@ mod tests {
         assert_eq!(c.node_reserve_slots("http://dsv:1"), 2);
         assert_eq!(c.node_reserve_slots("http://qwen-b:2"), 0);
         assert_eq!(c.node_reserve_slots("http://qwen-e:3"), 1);
+    }
+
+    #[test]
+    fn qwen4_nodes_default_to_greedy_temp_and_effort_mapped_thinking_budgets() {
+        let toml = r#"
+            nodes = ["http://dsv:1", "http://qwen-b:2", "http://qwen-custom:3"]
+            [node_meta."http://dsv:1"]
+            model = "dsv41"
+            [node_meta."http://qwen-b:2"]
+            model = "qwen4-35b-a3b"
+            [node_meta."http://qwen-custom:3"]
+            model = "qwen4-35b-a3b"
+            temperature = 0.2
+            low_thinking_tokens = 128
+            medium_thinking_tokens = 512
+        "#;
+        let c: Config = toml::from_str(toml).unwrap();
+
+        // dsv41 keeps reasoning_effort="low" and stays untouched on temperature/max_thinking_tokens
+        let dsv_body = serde_json::json!({"model": "dsv41", "messages": []});
+        let dsv_out = c.served("http://dsv:1", &dsv_body);
+        assert_eq!(dsv_out["reasoning_effort"], "low");
+        assert!(dsv_out.get("temperature").is_none());
+        assert!(dsv_out.get("max_thinking_tokens").is_none());
+
+        // qwen4 default / low effort -> temp 0.0, max_thinking_tokens 256
+        let q_def = serde_json::json!({"model": "qwen4-35b-a3b", "messages": []});
+        let q_out = c.served("http://qwen-b:2", &q_def);
+        assert_eq!(q_out["temperature"], 0.0);
+        assert_eq!(q_out["max_thinking_tokens"], 256);
+
+        let q_low = serde_json::json!({"model": "qwen4-35b-a3b", "messages": [], "reasoning_effort": "low"});
+        assert_eq!(c.served("http://qwen-b:2", &q_low)["max_thinking_tokens"], 256);
+
+        // medium -> 640; high / none / "" -> no max_thinking_tokens
+        let q_med = serde_json::json!({"model": "qwen4-35b-a3b", "messages": [], "reasoning_effort": "medium"});
+        assert_eq!(c.served("http://qwen-b:2", &q_med)["max_thinking_tokens"], 640);
+
+        let q_high = serde_json::json!({"model": "qwen4-35b-a3b", "messages": [], "reasoning_effort": "high"});
+        assert!(c.served("http://qwen-b:2", &q_high).get("max_thinking_tokens").is_none());
+
+        let q_none = serde_json::json!({"model": "qwen4-35b-a3b", "messages": [], "reasoning_effort": "none"});
+        assert!(c.served("http://qwen-b:2", &q_none).get("max_thinking_tokens").is_none());
+
+        let q_sup = serde_json::json!({"model": "qwen4-35b-a3b", "messages": [], "reasoning_effort": ""});
+        let q_sup_out = c.served("http://qwen-b:2", &q_sup);
+        assert!(q_sup_out.get("reasoning_effort").is_none());
+        assert!(q_sup_out.get("max_thinking_tokens").is_none());
+
+        // caller & node_meta overrides respected
+        let q_caller = serde_json::json!({"model": "qwen4-35b-a3b", "messages": [], "temperature": 0.7, "max_thinking_tokens": 999});
+        let q_caller_out = c.served("http://qwen-b:2", &q_caller);
+        assert_eq!(q_caller_out["temperature"], 0.7);
+        assert_eq!(q_caller_out["max_thinking_tokens"], 999);
+
+        let q_cust = c.served("http://qwen-custom:3", &q_med);
+        assert_eq!(q_cust["temperature"], 0.2);
+        assert_eq!(q_cust["max_thinking_tokens"], 512);
     }
 }
