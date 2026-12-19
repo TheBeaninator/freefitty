@@ -39,6 +39,8 @@ struct NodeState {
     url: String,
     up: bool,
     slots: u32,
+    /// Slots kept free for clients outside FreeFitty (config `reserve_slots`).
+    reserve: u32,
     busy: Option<u32>,
     mine: u32,
     mine_at_poll: u32,
@@ -63,7 +65,7 @@ impl NodeState {
         }
     }
     fn free(&self) -> i64 {
-        self.slots as i64 - self.load() as i64
+        self.slots.saturating_sub(self.reserve) as i64 - self.load() as i64
     }
     /// Turns waiting here other than the one holding `mine` (its ticket when it waits here).
     fn waiting_besides(&self, mine: Option<u64>) -> u32 {
@@ -237,7 +239,7 @@ impl Router {
             .iter()
             .map(|u| {
                 let m = cfg.node_meta.get(u);
-                NodeState { url: u.clone(), up: false, slots: m.and_then(|m| m.slots).unwrap_or(cfg.node_slots), busy: None, mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held: false, xfer: None,
+                NodeState { url: u.clone(), up: false, slots: m.and_then(|m| m.slots).unwrap_or(cfg.node_slots), reserve: cfg.reserve_slots, busy: None, mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held: false, xfer: None,
                             context_length: m.and_then(|m| m.context_length).unwrap_or(0), model: None, serves: cfg.node_model(u).to_owned() }
             })
             .collect();
@@ -358,7 +360,7 @@ impl Router {
         let mut held: usize = count.iter().map(|&c| c as usize).sum();
         for l in live.iter_mut().filter(|l| l.node.is_none()) {
             if held >= self.cfg.live_max { break; }
-            let ok = |i: usize| nodes[i].up && !nodes[i].held && nodes[i].serves == l.model && count[i] < nodes[i].slots;
+            let ok = |i: usize| nodes[i].up && !nodes[i].held && nodes[i].serves == l.model && count[i] < nodes[i].slots.saturating_sub(nodes[i].reserve);
             let home = l.home.as_deref().and_then(|h| (0..nodes.len()).find(|&i| nodes[i].url == h)).filter(|&i| ok(i));
             let Some(i) = home.or_else(|| (0..nodes.len()).filter(|&i| ok(i)).max_by_key(|&i| (nodes[i].free() - count[i] as i64, std::cmp::Reverse(i)))) else { continue };
             tracing::info!("{}: holding a slot on {} while live{}", l.thread, nodes[i].url, if nodes[i].free() - (count[i] as i64) > 0 { "" } else { " (the next one that frees there)" });
@@ -393,7 +395,7 @@ impl Router {
         self.lock_nodes()
             .await
             .iter()
-            .map(|n| serde_json::json!({"url": n.url, "up": n.up, "slots": n.slots, "load": n.load(), "mine": n.mine, "waiting": n.wanted, "held": n.held, "xfer": n.xfer, "model": n.model, "serves": n.serves, "context_length": n.context_length}))
+            .map(|n| serde_json::json!({"url": n.url, "up": n.up, "slots": n.slots, "reserve": n.reserve, "load": n.load(), "mine": n.mine, "waiting": n.wanted, "held": n.held, "xfer": n.xfer, "model": n.model, "serves": n.serves, "context_length": n.context_length}))
             .collect()
     }
 
@@ -1078,7 +1080,7 @@ mod tests {
     }
 
     fn node(url: &str, held: bool, xfer: bool) -> NodeState {
-        NodeState { url: url.into(), up: true, slots: 2, busy: Some(0), mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held, xfer: Some(xfer), context_length: 0, model: None, serves: M.into() }
+        NodeState { url: url.into(), up: true, slots: 2, reserve: 0, busy: Some(0), mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held, xfer: Some(xfer), context_length: 0, model: None, serves: M.into() }
     }
 
     #[tokio::test]
@@ -1285,6 +1287,19 @@ mod tests {
 
     fn live(thread: &str, node: Option<usize>, busy: bool) -> Live {
         Live { thread: thread.into(), model: M.into(), home: None, until: Instant::now() + Duration::from_secs(60), node, busy }
+    }
+
+    #[test]
+    fn reserved_slots_are_never_free_to_threads() {
+        let mut n = node("http://a", false, true);
+        n.slots = 16;
+        n.reserve = 2;
+        n.busy = Some(13);
+        assert_eq!(n.free(), 1);
+        n.busy = Some(14);
+        assert_eq!(n.free(), 0, "the last two slots stay free for outside clients");
+        n.busy = Some(15);
+        assert!(n.free() < 0);
     }
 
     #[test]

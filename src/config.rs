@@ -25,7 +25,7 @@ pub struct Config {
     /// the node that holds its prompt cache; a full node's long thread moves with its cache when `move_threads` is on.
     #[serde(default)]
     pub nodes: Vec<String>,
-    /// What a node's /health does not say, by node URL: `[node_meta."http://10.42.0.50:18080"]` with `model`
+    /// What a node's /health does not say, by node URL: `[node_meta."http://192.0.2.50:18080"]` with `model`
     /// (the model it serves; a turn runs only on nodes serving its request's model), `context_length`, `slots`,
     /// `grant = false` (not under `grant_cmd`: a node that is not a strixite worker lease, the StrixFold pair), and
     /// `down_wait_s` (how long a turn of its model waits while every node serving that model is down; default
@@ -38,6 +38,11 @@ pub struct Config {
     /// on any other; "" sends nothing).
     #[serde(default)]
     pub node_meta: std::collections::HashMap<String, NodeMeta>,
+    /// Slots on every node FreeFitty never fills, left for clients outside it (an external coding harness on the
+    /// same engine, 2026-12-16). The node's load counts every connection, so with this many slots kept back an
+    /// outside request always finds one free. 0 (the default): FreeFitty may fill the node.
+    #[serde(default)]
+    pub reserve_slots: u32,
     /// Slots a node is assumed to have while its /health does not say.
     #[serde(default = "d_slots")]
     pub node_slots: u32,
