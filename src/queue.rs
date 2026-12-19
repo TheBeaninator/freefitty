@@ -106,6 +106,12 @@ impl Queue {
         self.inflight.lock().unwrap().contains(thread)
     }
 
+    /// A due event is queued for this thread, waiting for a slice to pick it up.
+    pub fn has_due(&self, thread: &str) -> bool {
+        let now = now_ms();
+        self.events.lock().unwrap().values().any(|e| e.thread == thread && e.due_ms <= now)
+    }
+
     /// Stop the thread's running slice at its next await (a node request is dropped mid-generation): nothing it
     /// did is committed, as with a failed slice, and its events stay queued unless `forget_thread` took them
     /// first. False when no slice of the thread is running.

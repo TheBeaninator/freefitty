@@ -1158,7 +1158,7 @@ impl Engine {
             while keep > 1 && tokens(&history[(n - keep) as usize..]) > self.cfg.compact_at_tokens / 2 { keep -= 1; }
         }
         let mut keep_from = n - keep;
-        while keep_from > from && history[keep_from as usize].get("role").and_then(|r| r.as_str()) == Some("tool") { keep_from -= 1; }
+        while keep_from > from && (keep_from as usize) < history.len() && history[keep_from as usize].get("role").and_then(|r| r.as_str()) == Some("tool") { keep_from -= 1; }
         if keep_from <= from {
             return Ok(Refocused::Nothing);
         }
@@ -1170,7 +1170,7 @@ impl Engine {
         let awaited: Vec<String> = meta.pending.iter().map(|p| format!("{} ({})", p.id, p.name)).collect();
         if !awaited.is_empty() { instruction.push_str(&format!("\n\nTool calls still awaiting results: {}", awaited.join(", "))); }
         // the messages the notes replace: the view up to the cut (the prefix and bridge included), then the ask
-        let cut = view.len() - (n - keep_from) as usize;
+        let cut = view.len().saturating_sub((n - keep_from) as usize);
         let mut messages: Vec<Value> = view[..cut].to_vec();
         messages.push(json!({"role": "user", "content": instruction}));
         self.fade(&mut messages, meta, history);

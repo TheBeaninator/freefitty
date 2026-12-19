@@ -345,6 +345,7 @@ impl Dispatcher {
     }
 
     async fn run(&self) {
+        let mut last_sweep = std::time::Instant::now().checked_sub(Duration::from_secs(30)).unwrap_or_else(std::time::Instant::now);
         loop {
             let pending = match self.store.invocations() {
                 Ok(p) => p,
@@ -359,7 +360,10 @@ impl Dispatcher {
                 if inv.next_ms > now { continue; }   // backing off after a failure; the 30 s tick returns to it
                 self.post(inv).await;
             }
-            self.sweep_orphaned_pending(crate::store::now_ms());
+            if last_sweep.elapsed() >= Duration::from_secs(30) {
+                self.sweep_orphaned_pending(crate::store::now_ms());
+                last_sweep = std::time::Instant::now();
+            }
             let _ = tokio::time::timeout(Duration::from_secs(30), self.notify.notified()).await;
         }
     }
@@ -370,6 +374,10 @@ impl Dispatcher {
         if self.cfg.pending_tool_timeout_s == 0 && self.cfg.pending_job_timeout_s == 0 {
             return 0;
         }
+        let threads = match self.store.threads() {
+            Ok(t) => t,
+            Err(e) => { tracing::error!("orphan-sweep threads: {e}"); return 0; }
+        };
         let active_invs: std::collections::HashSet<String> = match self.store.invocations() {
             Ok(v) => v.into_iter().map(|i| i.call).collect(),
             Err(e) => { tracing::error!("orphan-sweep invocations: {e}"); return 0; }
@@ -380,10 +388,6 @@ impl Dispatcher {
                 _ => None,
             }).collect(),
             Err(e) => { tracing::error!("orphan-sweep events: {e}"); return 0; }
-        };
-        let threads = match self.store.threads() {
-            Ok(t) => t,
-            Err(e) => { tracing::error!("orphan-sweep threads: {e}"); return 0; }
         };
         let mut reaped = 0usize;
         for (thread, meta) in threads {
@@ -397,7 +401,7 @@ impl Dispatcher {
                 if is_internal_name || p.name.contains("subscribe") { continue; }
                 if p.created_ms > 0 && !p.external_rap { continue; }
                 if active_invs.contains(&p.id) || queued_results.contains(&p.id) { continue; }
-                let timeout_s = if matches!(p.name.as_str(), "run" | "wait_for") {
+                let timeout_s = if matches!(p.name.as_str(), "run" | "wait_for" | "steward_act" | "steward_undo" | "weights_place" | "weights_request" | "image_generate") {
                     self.cfg.pending_job_timeout_s
                 } else {
                     self.cfg.pending_tool_timeout_s
