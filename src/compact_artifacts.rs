@@ -489,6 +489,7 @@ pub fn process_refocus_plan(
     history: &[Value],
     summary: &str,
     now_ms: u64,
+    keep_tokens_override: u64,
 ) -> PlanResult {
     let mut directives: Vec<PlanDirective> = Vec::new();
     let mut note_lines: Vec<String> = Vec::new();
@@ -513,7 +514,9 @@ pub fn process_refocus_plan(
 
     let notes_text = note_lines.join("\n").trim().to_string();
     let notes_est = (notes_text.len() as u64) / 4;
-    let mut keep_budget = if cfg.compact_keep_tokens > 0 {
+    let mut keep_budget = if keep_tokens_override > 0 {
+        keep_tokens_override
+    } else if cfg.compact_keep_tokens > 0 {
         cfg.compact_keep_tokens
     } else if cfg.compact_at_tokens > 0 {
         cfg.compact_at_tokens / 4
@@ -855,7 +858,7 @@ pub fn process_compaction_artifacts(
     summary: &str,
     now_ms: u64,
 ) -> String {
-    process_refocus_plan(cfg, agent, compaction_gen, from, keep_from, history, summary, now_ms).summary
+    process_refocus_plan(cfg, agent, compaction_gen, from, keep_from, history, summary, now_ms, 0).summary
 }
 
 #[cfg(test)]
@@ -931,7 +934,7 @@ mod tests {
         ];
         // KEEP 1..1 should extend to 1..2 (tool pair closure); KEEP 2..2 alone should be rejected
         let summary = "KEEP 1..1 | need call\nKEEP 2..2 | lone result\nSLICE snip 0:L2-3,0:C0-5 | review: check lines\nDROP 3..3 | done\nNotes.";
-        let res = process_refocus_plan(&cfg, "agent-s", 1, 0, 4, &history, summary, 1000);
+        let res = process_refocus_plan(&cfg, "agent-s", 1, 0, 4, &history, summary, 1000, 0);
         assert_eq!(res.kept, vec![(1, 2)], "KEEP 1..1 extended to include tool result 2");
         assert!(res.summary.contains("extended to #1..#2"), "{}", res.summary);
         assert!(res.summary.contains("tool result #2 without its assistant call"), "{}", res.summary);

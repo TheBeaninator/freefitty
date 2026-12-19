@@ -1194,7 +1194,10 @@ impl Engine {
         // unsteered: the notes are stored text the thread will believe, so memory stays separate from voice (a
         // persona's steering never colors what a later freeze of these notes bakes in). The cost: the node reads
         // this view without the steered cache.
-        let mut body = json!({"model": self.model_of(meta), "messages": messages, "tools": defs, "tool_choice": "none", "max_tokens": self.cfg.compact_summary_tokens + self.cfg.compact_reasoning_tokens, "stream": false});
+        let model = self.model_of(meta);
+        let reasoning_tokens = self.cfg.compact_reasoning_tokens_for(meta.node.as_deref(), &model);
+        let keep_tokens = self.cfg.compact_keep_tokens_for(meta.node.as_deref(), &model);
+        let mut body = json!({"model": model, "messages": messages, "tools": defs, "tool_choice": "none", "max_tokens": self.cfg.compact_summary_tokens + reasoning_tokens, "stream": false});
         // under scope "prefix" the generation is plain by construction, so the refocus keeps the steering fields and
         // the node serves the view from the expert's cached (steered) reading instead of reading it again
         if let Some(e) = meta.expert.as_ref().and_then(|k| self.store.expert(k).ok().flatten()) {
@@ -1249,7 +1252,7 @@ impl Engine {
         let agent = crate::workspace::Workspace::agent_of(&self.store, thread);
         let compaction_gen = (meta.compactions.len() as u64) + 1;
         let plan = crate::compact_artifacts::process_refocus_plan(
-            &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now,
+            &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now, keep_tokens,
         );
         let c = Compaction { from: keep_from, summary: plan.summary, focus, at_ms: now, summarized: keep_from - from, tokens_before: est, truncated, memory, duties, kept: plan.kept };
         self.store.compact(thread, &c)?;

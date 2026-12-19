@@ -432,6 +432,12 @@ pub struct NodeMeta {
     /// thread made one call in 293 turns, and the same turn replayed with `reasoning_effort` "low" went on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Per-node/per-model override for `compact_reasoning_tokens` (unset: global `compact_reasoning_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_reasoning_tokens: Option<u64>,
+    /// Per-node/per-model override for `compact_keep_tokens` (unset: global `compact_keep_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_keep_tokens: Option<u64>,
     /// An on-demand window engine (ondemand.rs): `window_url` exits 0 open / 2 pending / 1 none, `window_up` starts a
     /// window and returns at once. Both or neither, and only on a node with its own `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -666,6 +672,39 @@ impl Config {
         format!("{}/rap/callback/{}", base.trim_end_matches('/'), self.callback_token)
     }
 
+    /// Effective `compact_reasoning_tokens` for a thread on `node` / `model`:
+    /// checks `node_meta[node]`, then any `node_meta` serving `model`, then global `compact_reasoning_tokens`.
+    pub fn compact_reasoning_tokens_for(&self, node: Option<&str>, model: &str) -> u64 {
+        if let Some(u) = node {
+            if let Some(v) = self.node_meta.get(u).and_then(|m| m.compact_reasoning_tokens) {
+                return v;
+            }
+        }
+        if let Some(v) = self.node_meta.values()
+            .filter(|m| m.model.as_deref().unwrap_or(&self.model) == model)
+            .find_map(|m| m.compact_reasoning_tokens)
+        {
+            return v;
+        }
+        self.compact_reasoning_tokens
+    }
+
+    /// Effective `compact_keep_tokens` override for a thread on `node` / `model` (0 = use default fallback).
+    pub fn compact_keep_tokens_for(&self, node: Option<&str>, model: &str) -> u64 {
+        if let Some(u) = node {
+            if let Some(v) = self.node_meta.get(u).and_then(|m| m.compact_keep_tokens) {
+                return v;
+            }
+        }
+        if let Some(v) = self.node_meta.values()
+            .filter(|m| m.model.as_deref().unwrap_or(&self.model) == model)
+            .find_map(|m| m.compact_keep_tokens)
+        {
+            return v;
+        }
+        self.compact_keep_tokens
+    }
+
     pub fn compact_prompt(&self) -> Result<String> {
         Ok(match &self.compact_prompt_file {
             Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
@@ -884,5 +923,27 @@ mod tests {
         assert!(c2.model_read(&d.join("op").display().to_string()).unwrap_err().to_string().contains("FreeFitty's own"), "a token file stays closed");
         std::fs::write(&cfg, format!("{files}operator_token = \"inline-token-0123456789\"\n")).unwrap();
         assert!(Config::load(&cfg).err().unwrap().to_string().contains("not both"));
+    }
+
+    #[test]
+    fn compact_headroom_per_node_and_model_overrides() {
+        let mut cfg = Config::default();
+        cfg.model = "dsv41".into();
+        cfg.compact_reasoning_tokens = 8192;
+        cfg.compact_keep_tokens = 4000;
+        let mut qm = NodeMeta::default();
+        qm.model = Some("qwen4-35b-a3b".into());
+        qm.compact_reasoning_tokens = Some(2048);
+        qm.compact_keep_tokens = Some(1500);
+        cfg.node_meta.insert("http://192.0.2.51:18080".into(), qm);
+        // exact node URL match
+        assert_eq!(cfg.compact_reasoning_tokens_for(Some("http://192.0.2.51:18080"), "qwen4-35b-a3b"), 2048);
+        assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.51:18080"), "qwen4-35b-a3b"), 1500);
+        // model match without node URL
+        assert_eq!(cfg.compact_reasoning_tokens_for(None, "qwen4-35b-a3b"), 2048);
+        assert_eq!(cfg.compact_keep_tokens_for(None, "qwen4-35b-a3b"), 1500);
+        // other model falls back to global
+        assert_eq!(cfg.compact_reasoning_tokens_for(Some("http://192.0.2.50:18080"), "dsv41"), 8192);
+        assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.50:18080"), "dsv41"), 4000);
     }
 }
