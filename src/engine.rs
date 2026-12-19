@@ -172,6 +172,10 @@ pub fn page_after(after_turns: u64, meta: &ThreadMeta) -> u64 {
 /// stub call on the notes or notice side so the template sees a call before every result. `pending` is the
 /// thread's pending list as read at slice start.
 pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending: &[PendingCall], page_min_bytes: u64) -> Vec<Value> {
+    live_view_opts(prefix, meta, history, pending, page_min_bytes, false)
+}
+
+pub fn live_view_opts(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending: &[PendingCall], page_min_bytes: u64, append_only_recall: bool) -> Vec<Value> {
     let mut v: Vec<Value> = prefix.to_vec();
     let low = meta.compactions.last().map(|c| c.from as usize).unwrap_or(0).min(history.len());
     let from = (meta.window_from as usize).max(low).min(history.len());
@@ -237,8 +241,9 @@ pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending
     // old tool results below the paging mark are handles; the text stays stored and `recall` returns it
     let paged_before = (meta.paged_before as usize).min(history.len());
     let calls = if page_min_bytes > 0 && paged_before > from { window::calls_by_id(history) } else { Default::default() };
+    let pins: &[u64] = if append_only_recall { &[] } else { &meta.pinned };
     for i in from..history.len() {
-        if page_min_bytes > 0 && i < paged_before && window::pageable(history, i, page_min_bytes, &meta.pinned) {
+        if page_min_bytes > 0 && i < paged_before && window::pageable(history, i, page_min_bytes, pins) {
             v.push(window::handle(i, &history[i], &calls));
         } else {
             v.push(history[i].clone());
@@ -305,7 +310,7 @@ impl Engine {
         let meta = self.store.thread(thread)?.unwrap_or_default();
         let history = self.store.messages(thread)?;
         let p = prefix(&self.system, &self.store, &meta)?;
-        Ok(live_view(&p, &meta, &history, &meta.pending, self.page_min()))
+        Ok(live_view_opts(&p, &meta, &history, &meta.pending, self.page_min(), self.cfg.append_only_recall))
     }
 
     async fn run(&self, thread: &str, batch: &[(u64, Event)]) -> anyhow::Result<Outcome> {
@@ -451,7 +456,7 @@ impl Engine {
         let mut asked = 0usize;
 
         // ---- refocus -----------------------------------------------------------------------------
-        let mut view = live_view(&prefix, &meta, &history, &pending_at_start, self.page_min());
+        let mut view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min(), self.cfg.append_only_recall);
         let mut est = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
         if self.cfg.compaction && (refocus.is_some() || (self.cfg.compact_at_tokens > 0 && est > self.cfg.compact_at_tokens)) {
             let focus = refocus.clone().flatten();
@@ -460,7 +465,7 @@ impl Engine {
                     meta.window_from = c.from;
                     meta.compactions.push(c);
                     meta.node = None;
-                    view = live_view(&prefix, &meta, &history, &pending_at_start, self.page_min());
+                    view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min(), self.cfg.append_only_recall);
                     est = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
                     if self.cfg.compact_at_tokens > 0 && est > self.cfg.compact_at_tokens {
                         tracing::warn!("{thread}: still ~{est} tokens after refocusing (the kept tail or the new messages are large)");
@@ -488,7 +493,7 @@ impl Engine {
             if let Some(to) = window::page_advance(&history, from, meta.paged_before as usize, boundary, self.cfg.page_results_min_bytes, self.cfg.page_results_batch, &meta.pinned) {
                 let n = (from.max(meta.paged_before as usize)..to).filter(|&i| window::pageable(&history, i, self.cfg.page_results_min_bytes, &meta.pinned)).count();
                 meta.paged_before = to as u64;
-                view = live_view(&prefix, &meta, &history, &pending_at_start, self.page_min());
+                view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min(), self.cfg.append_only_recall);
                 let before = est;
                 est = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
                 tracing::info!("{thread}: paged {n} tool results below #{to} (view ~{before} -> ~{est} tokens)");
@@ -1180,7 +1185,7 @@ impl Engine {
         let all = self.tools.current().await;
         defs.extend(all.defs.iter().cloned());
         let defs = rap::scope_defs(self.experts.with_tools(defs).await, meta.tools.as_deref(), &all.optin_defs);
-        let mut messages = live_view(&p, &meta, &history, &meta.pending, self.page_min());
+        let mut messages = live_view_opts(&p, &meta, &history, &meta.pending, self.page_min(), self.cfg.append_only_recall);
         self.fade(&mut messages, &meta, &history);
         let mut body = json!({"model": self.model_of(&meta), "messages": messages, "tools": defs, "max_tokens": self.cfg.max_output_tokens, "stream": false});
         self.steer_into(&mut body, &meta);
@@ -1229,7 +1234,7 @@ impl Engine {
             let b = window::page_boundary(history, new_from, after) as u64;
             meta.paged_before = meta.paged_before.max(b);
         }
-        let view = live_view(prefix, meta, history, pending, self.page_min());
+        let view = live_view_opts(prefix, meta, history, pending, self.page_min(), self.cfg.append_only_recall);
         let after = calibrated(tokens(&view) + tokens(new_messages), scale);
         tracing::info!("{thread}: paged out messages #{from} to #{} (view ~{est} -> ~{after} tokens, budget {budget}, cut {})", new_from - 1, meta.window_cuts);
         Some((view, after))
@@ -1745,6 +1750,36 @@ mod tests {
         assert_eq!(epoch_since(Some(&rec("a", 0, 100)), "b", 200, true), 200);
         assert_eq!(epoch_since(Some(&rec("a", 0, 100)), "b", 200, false), 100);
         assert_eq!(epoch_since(Some(&rec("b", 200, 300)), "b", 400, true), 200);
+    }
+
+    #[test]
+    fn append_only_recall_keeps_paged_prefix_byte_identical_and_survives_window_cut() {
+        let prefix = vec![json!({"role": "system", "content": "sys"})];
+        let big = "payload-".repeat(40);
+        let history = vec![
+            json!({"role": "user", "content": "start"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"/a\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big}),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        let mut meta = ThreadMeta { paged_before: 3, ..Default::default() };
+        let before = live_view_opts(&prefix, &meta, &history, &[], 64, true);
+        assert!(before[3]["content"].as_str().unwrap().contains("[Paged out:") && before[3]["content"].as_str().unwrap().contains("recall(#2)"), "handle expected before recall: {before:?}");
+
+        // Model calls recall on #2 -> meta.pinned records 2
+        meta.pinned.push(2);
+        let after_append_only = live_view_opts(&prefix, &meta, &history, &[], 64, true);
+        assert_eq!(after_append_only, before, "append_only_recall must keep paged prefix byte-for-byte identical for KV-cache hits");
+
+        // Legacy mode (append_only_recall=false) still un-handles #2 in place
+        let after_legacy = live_view_opts(&prefix, &meta, &history, &[], 64, false);
+        assert_eq!(after_legacy[3]["content"].as_str().unwrap(), big);
+
+        // On a subsequent window cut past #2, resident pins still carry #2 in [Kept in view]
+        meta.window_from = 3;
+        meta.resident = vec![2];
+        let after_cut = live_view_opts(&prefix, &meta, &history, &[], 64, true);
+        assert!(after_cut.iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("payload-"))), "resident pin survives window cut");
     }
 
     #[test]

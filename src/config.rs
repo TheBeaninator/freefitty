@@ -347,6 +347,10 @@ pub struct Config {
     /// Maximum inline synchronous RAP completions per slice (caps single-slice slot hold time).
     #[serde(default = "d_inline_rap_rounds")]
     pub inline_rap_rounds: usize,
+    /// Keep paged tool-result handles immutable in live_view when recalled (the recalled content still appends
+    /// as the recall tool result and promotes into resident pins on window cuts without mutating earlier prefix KV).
+    #[serde(default)]
+    pub append_only_recall: bool,
     /// The file this config was loaded from (`Config::load`), so its directory stays closed to the model.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
