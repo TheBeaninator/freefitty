@@ -241,7 +241,7 @@ impl Router {
             .iter()
             .map(|u| {
                 let m = cfg.node_meta.get(u);
-                NodeState { url: u.clone(), up: false, slots: m.and_then(|m| m.slots).unwrap_or(cfg.node_slots), reserve: cfg.reserve_slots, busy: None, mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held: false, xfer: None,
+                NodeState { url: u.clone(), up: false, slots: m.and_then(|m| m.slots).unwrap_or(cfg.node_slots), reserve: cfg.node_reserve_slots(u), busy: None, mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held: false, xfer: None,
                             context_length: m.and_then(|m| m.context_length).unwrap_or(0), model: None, serves: cfg.node_model(u).to_owned() }
             })
             .collect();

@@ -425,6 +425,9 @@ pub struct NodeMeta {
     pub context_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
+    /// Per-node override for global `reserve_slots` (0 lets FreeFitty use every slot on a dedicated worker node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_slots: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -529,6 +532,11 @@ impl Config {
     /// The model a node serves: its `node_meta` model, else `model`.
     pub fn node_model(&self, url: &str) -> &str {
         self.node_meta.get(url).and_then(|m| m.model.as_deref()).unwrap_or(&self.model)
+    }
+
+    /// Slots reserved on `url` for clients outside FreeFitty: its `node_meta.reserve_slots`, else global `reserve_slots`.
+    pub fn node_reserve_slots(&self, url: &str) -> u32 {
+        self.node_meta.get(url).and_then(|m| m.reserve_slots).unwrap_or(self.reserve_slots)
     }
 }
 
@@ -997,5 +1005,28 @@ mod tests {
         // explicit Some(0) disables KEEP on that node
         cfg.node_meta.get_mut("http://192.0.2.51:18080").unwrap().compact_keep_tokens = Some(0);
         assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.51:18080"), "qwen4-35b-a3b"), Some(0));
+    }
+
+    #[test]
+    fn node_meta_reserve_slots_overrides_global_per_node() {
+        let toml = r#"
+            reserve_slots = 2
+            nodes = ["http://dsv:1", "http://qwen-b:2", "http://qwen-e:3"]
+            [node_meta."http://dsv:1"]
+            model = "dsv41"
+            slots = 16
+            [node_meta."http://qwen-b:2"]
+            model = "qwen4-35b-a3b"
+            slots = 8
+            reserve_slots = 0
+            [node_meta."http://qwen-e:3"]
+            model = "qwen4-35b-a3b"
+            slots = 8
+            reserve_slots = 1
+        "#;
+        let c: Config = toml::from_str(toml).unwrap();
+        assert_eq!(c.node_reserve_slots("http://dsv:1"), 2);
+        assert_eq!(c.node_reserve_slots("http://qwen-b:2"), 0);
+        assert_eq!(c.node_reserve_slots("http://qwen-e:3"), 1);
     }
 }
