@@ -174,14 +174,8 @@ pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending
     let stubs = window::orphan_calls(history, from, if from > 0 { pending } else { &[] });
     let mut stubs_placed = false;
     if let Some(c) = meta.compactions.last() {
-        let focus = c.focus.as_deref().map(|f| format!(" Focus: {f}")).unwrap_or_default();
-        // the memory snapshot goes inside this line: the notes message may carry stub calls the tail's results follow
-        let memory = c.memory.as_deref().map(|m| format!("\n[Your memory file my/{} as of this refocus:]\n{m}", crate::workspace::MEMORY)).unwrap_or_default()
-            + &c.duties.as_deref().map(|d| format!("\n[Your standing duties as of this refocus:]\n{d}")).unwrap_or_default();
-        v.push(json!({"role": "user", "content": format!("[Refocus. The conversation so far is replaced by your notes, which follow.{focus}]{memory}")}));
-        let mut notes = json!({"role": "assistant", "content": c.summary});
-        if !stubs.is_empty() && from == low && c.kept.is_empty() { notes["tool_calls"] = Value::Array(stubs.clone()); stubs_placed = true; }
-        v.push(notes);
+        // Stable kept anchors FIRST (right after system prefix, sorted by survived DESC, start ASC)
+        // so frequently-kept anchors lock into the front of the context for KV-cache prefix reuse across refocuses.
         if from == low && !c.kept.is_empty() {
             for &(a, b) in &c.kept {
                 let a = (a as usize).min(low);
@@ -189,6 +183,9 @@ pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending
                 if a <= b && b < history.len() {
                     let marker = format!("[kept msgs #{a}..#{b} of the earlier conversation]");
                     let mut first = history[a].clone();
+                    if v.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user") {
+                        v.push(json!({"role": "assistant", "content": "[kept anchor acknowledged]"}));
+                    }
                     if first.get("role").and_then(Value::as_str) == Some("user") {
                         match first.get_mut("content") {
                             Some(Value::String(s)) => { *s = format!("{marker}\n{s}"); }
@@ -207,7 +204,18 @@ pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending
                     }
                 }
             }
+            if v.last().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user") {
+                v.push(json!({"role": "assistant", "content": "[kept anchor acknowledged]"}));
+            }
         }
+        let focus = c.focus.as_deref().map(|f| format!(" Focus: {f}")).unwrap_or_default();
+        // the memory snapshot goes inside this line: the notes message may carry stub calls the tail's results follow
+        let memory = c.memory.as_deref().map(|m| format!("\n[Your memory file my/{} as of this refocus:]\n{m}", crate::workspace::MEMORY)).unwrap_or_default()
+            + &c.duties.as_deref().map(|d| format!("\n[Your standing duties as of this refocus:]\n{d}")).unwrap_or_default();
+        v.push(json!({"role": "user", "content": format!("[Refocus. The conversation so far is replaced by your notes, which follow.{focus}]{memory}")}));
+        let mut notes = json!({"role": "assistant", "content": c.summary});
+        if !stubs.is_empty() && from == low { notes["tool_calls"] = Value::Array(stubs.clone()); stubs_placed = true; }
+        v.push(notes);
     }
     if from > low {
         let resident: Vec<u64> = meta.resident.iter().copied().filter(|&i| (i as usize) < from).collect();
@@ -1197,11 +1205,17 @@ impl Engine {
         if keep_from <= from {
             return Ok(Refocused::Nothing);
         }
+        let prev_kept: Vec<(u64, u64)> = meta.compactions.last().map(|c| c.kept.clone()).unwrap_or_default();
+        let prev_survived: Vec<u32> = meta.compactions.last().map(|c| c.kept_survived.clone()).unwrap_or_default();
         let mut instruction = self.compact_prompt.clone();
         if self.cfg.compact_artifacts && self.cfg.workspace_dir.is_some() {
             instruction.push_str(&format!("\n\nMessages being compacted (valid KEEP/ARTIFACT/SLICE indices): #{from}..#{}", keep_from.saturating_sub(1)));
         } else {
             instruction.push_str(&format!("\n\nMessages being compacted (valid KEEP indices): #{from}..#{}", keep_from.saturating_sub(1)));
+        }
+        if !prev_kept.is_empty() {
+            let prior: Vec<String> = prev_kept.iter().map(|&(a, b)| format!("#{a}..#{b}")).collect();
+            instruction.push_str(&format!(" (prior kept anchors that may also be re-kept: {})", prior.join(", ")));
         }
         if let Some(f) = &focus { instruction.push_str(&format!("\n\nThe focal point to write around: {f}")); }
         let awaited: Vec<String> = meta.pending.iter().map(|p| format!("{} ({})", p.id, p.name)).collect();
@@ -1279,9 +1293,9 @@ impl Engine {
             .flat_map(|p| [Some(p.id.clone()), p.provider_call_id.clone()].into_iter().flatten())
             .collect();
         let plan = crate::compact_artifacts::process_refocus_plan(
-            &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now, keep_tokens, &pending_ids,
+            &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now, keep_tokens, &pending_ids, &prev_kept, &prev_survived,
         );
-        let c = Compaction { from: keep_from, summary: plan.summary, focus, at_ms: now, summarized: keep_from - from, tokens_before: est, truncated, memory, duties, kept: plan.kept };
+        let c = Compaction { from: keep_from, summary: plan.summary, focus, at_ms: now, summarized: keep_from - from, tokens_before: est, truncated, memory, duties, kept: plan.kept, kept_survived: plan.kept_survived };
         self.store.compact(thread, &c)?;
         tracing::info!(
             "{thread}: refocused at {keep_from} ({} messages folded, {} kept spans (~{} tok), {} artifacts, {} plan_notes, ~{est} tokens before, completion={:?} reasoning={:?} reasoning_chars={last_reasoning_chars}{})",
@@ -1622,7 +1636,7 @@ mod tests {
         ];
         let mut meta = ThreadMeta::default();
         assert_eq!(live_view(&prefix, &meta, &history, &pending, 0).len(), 4);
-        meta.compactions.push(Compaction { from: 1, summary: "notes".into(), focus: Some("f".into()), at_ms: 0, summarized: 1, tokens_before: 0, truncated: false, memory: None, duties: None, kept: Vec::new() });
+        meta.compactions.push(Compaction { from: 1, summary: "notes".into(), focus: Some("f".into()), at_ms: 0, summarized: 1, tokens_before: 0, truncated: false, memory: None, duties: None, kept: Vec::new(), kept_survived: Vec::new() });
         let v = live_view(&prefix, &meta, &history, &pending, 0);
         assert_eq!(v.len(), 1 + 2 + 2);
         assert_eq!(v[2]["content"], "notes");

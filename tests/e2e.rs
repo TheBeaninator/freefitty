@@ -84,12 +84,12 @@ async fn completions(State(m): State<Arc<FakeModel>>, Json(body): Json<Value>) -
         let text = format!("NOTES over {} messages{}{}", msgs.len() - 1, focus.map(|f| format!(" focus={f}")).unwrap_or_default(), if cut { " (cut" } else { "" });
         return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": if cut { "length" } else { "stop" }}], "usage": {"prompt_tokens": 1}})));
     }
-    if msgs.len() > 1 && msgs[1]["content"].as_str().is_some_and(|c| c.starts_with("[Refocus.")) {
+    if let Some(ri) = msgs.iter().position(|m| m["content"].as_str().is_some_and(|c| c.starts_with("[Refocus."))) {
         // after a refocus the model sees the bridge: answer with what it sees so the test can check it
-        assert_eq!(msgs[2]["role"], "assistant");
-        let bridged_calls = msgs[2]["tool_calls"].as_array().map(|a| a.len()).unwrap_or(0);
+        assert_eq!(msgs[ri + 1]["role"], "assistant");
+        let bridged_calls = msgs[ri + 1]["tool_calls"].as_array().map(|a| a.len()).unwrap_or(0);
         if last["role"] == "user" && !content.starts_with("refocus") {
-            let message = json!({"role": "assistant", "content": format!("after refocus: {} messages, notes={}, bridged={bridged_calls}: {content}", msgs.len(), msgs[2]["content"].as_str().unwrap_or(""))});
+            let message = json!({"role": "assistant", "content": format!("after refocus: {} messages, notes={}, bridged={bridged_calls}: {content}", msgs.len(), msgs[ri + 1]["content"].as_str().unwrap_or(""))});
             return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": message}], "usage": {"prompt_tokens": 1}})));
         }
     }
@@ -2416,14 +2416,42 @@ async fn refocus_plan_keep_slice_table_budgets_and_pending_calls() {
     assert!(notes_txt.contains("outside compacted transcript"), "{notes_txt}");
     assert!(notes_txt.contains("invalid KEEP range"), "{notes_txt}");
 
-    // Kept middle messages appear in order between notes and tail, without consecutive user turns
+    // Kept middle messages appear BEFORE notes (right after system prefix) for KV-cache prefix reuse, without consecutive user turns
     let all_text: Vec<&str> = msgs.iter().filter_map(|m| m["content"].as_str()).collect();
-    let notes_pos = all_text.iter().position(|c| c.contains("Refocus summary notes.")).unwrap();
     let kept_pos = all_text.iter().position(|c| c.contains("[kept msgs #2..#3") && c.contains("middle-secret-fact")).unwrap();
+    let notes_pos = all_text.iter().position(|c| c.contains("Refocus summary notes.")).unwrap();
     let tail_pos = all_text.iter().position(|c| *c == "turn-four").unwrap();
-    assert!(notes_pos < kept_pos && kept_pos < tail_pos, "order: {notes_pos} < {kept_pos} < {tail_pos}");
+    assert!(kept_pos < notes_pos && notes_pos < tail_pos, "prefix-cache order: {kept_pos} < {notes_pos} < {tail_pos}");
     for win in msgs.windows(2) {
         assert!(!(win[0]["role"] == "user" && win[1]["role"] == "user"), "consecutive user messages in view: {win:?}");
+    }
+
+    // Multi-refocus survival: refocus #2 re-keeps #2..#3 (survived=2) AND newly keeps #6..#7 (survived=1).
+    // #2..#3 must remain at the EXACT same front index ahead of #6..#7 and ahead of the new notes!
+    api.say("turn-five", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    api.say("turn-six", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    *h.model.refocus_reply.lock().unwrap() = Some(
+        "KEEP 2..3 | still essential anchor\n\
+         KEEP 6..7 | newer keep\n\
+         Refocus two notes.".to_string()
+    );
+    api.post(&format!("/threads/{t}/compact"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    h.model.bodies.lock().unwrap().clear();
+    api.say("after-plan-2", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    let bodies2 = h.model.bodies.lock().unwrap().clone();
+    let msgs2 = bodies2.last().unwrap()["messages"].as_array().unwrap();
+    let texts2: Vec<&str> = msgs2.iter().filter_map(|m| m["content"].as_str()).collect();
+    let k1_pos2 = texts2.iter().position(|c| c.contains("[kept msgs #2..#3") && c.contains("middle-secret-fact")).unwrap();
+    let k2_pos2 = texts2.iter().position(|c| c.contains("[kept msgs #6..#7") && c.contains("turn-four")).unwrap();
+    let notes2_pos = texts2.iter().position(|c| c.contains("Refocus two notes.")).unwrap();
+    assert_eq!(k1_pos2, kept_pos, "re-kept anchor stayed at the exact same front offset for KV-cache prefix reuse");
+    assert!(k1_pos2 < k2_pos2 && k2_pos2 < notes2_pos, "survival order: {k1_pos2} < {k2_pos2} < {notes2_pos}");
+    for win in msgs2.windows(2) {
+        assert!(!(win[0]["role"] == "user" && win[1]["role"] == "user"), "consecutive user messages after refocus #2: {win:?}");
     }
     // Folded message 0 is not in live messages
     assert!(!all_text.iter().any(|c| *c == "alpha\nbeta\ngamma\ndelta"));

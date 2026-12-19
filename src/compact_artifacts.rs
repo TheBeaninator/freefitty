@@ -49,8 +49,10 @@ struct ArtifactIndex {
 pub struct PlanResult {
     /// Cleaned notes followed by any code-built Artifacts table and Plan notes.
     pub summary: String,
-    /// Sorted, disjoint `(start, end)` inclusive history ranges kept verbatim in the live view.
+    /// Disjoint `(start, end)` inclusive history ranges kept verbatim, ordered by `(survived DESC, start ASC)`.
     pub kept: Vec<(u64, u64)>,
+    /// Parallel survival count for each span in `kept` (1 = newly kept, 2+ = re-kept across refocuses).
+    pub kept_survived: Vec<u32>,
     /// Estimated tokens in `kept` spans.
     pub kept_tokens: u64,
     /// Number of ARTIFACT/SLICE files saved in this cut.
@@ -420,9 +422,24 @@ fn tool_call_index(history: &[Value]) -> (HashMap<String, u64>, HashMap<String, 
     (call_at, results_of)
 }
 
+fn in_prev_kept(idx: u64, prev_kept: &[(u64, u64)]) -> bool {
+    prev_kept.iter().any(|&(a, b)| idx >= a && idx <= b)
+}
+
+fn keep_range_valid(start: u64, end: u64, from: u64, keep_from: u64, history_len: usize, prev_kept: &[(u64, u64)]) -> bool {
+    if (end as usize) >= history_len {
+        return false;
+    }
+    if start >= from && end < keep_from {
+        return true;
+    }
+    // Allow re-keeping a range that was kept in the previous refocus (so stable anchors survive across refocuses)
+    prev_kept.iter().any(|&(a, b)| start >= a && end <= b)
+}
+
 /// Validate and close tool call/result pairs for a `KEEP start..=end` range.
-/// Extends `end` forward to include results of any included assistant call; rejects lone tool results
-/// or calls whose results lie outside `[from, keep_from)`.
+/// Extends `end` forward to include results of any included assistant call; rejects lone tool results,
+/// pending calls, or calls whose results lie outside the selectable range.
 fn close_keep_range(
     start: u64,
     mut end: u64,
@@ -432,6 +449,7 @@ fn close_keep_range(
     call_at: &HashMap<String, u64>,
     results_of: &HashMap<String, Vec<u64>>,
     pending_ids: &HashSet<&str>,
+    prev_kept: &[(u64, u64)],
 ) -> Result<(u64, bool), String> {
     let orig_end = end;
     let mut cursor = start;
@@ -458,7 +476,8 @@ fn close_keep_range(
                     }
                     if let Some(res_idxs) = results_of.get(cid) {
                         for &r_idx in res_idxs {
-                            if r_idx < from || r_idx >= keep_from || (r_idx as usize) >= history.len() {
+                            let valid_r = (r_idx >= from && r_idx < keep_from) || in_prev_kept(r_idx, prev_kept);
+                            if !valid_r || (r_idx as usize) >= history.len() {
                                 return Err(format!(
                                     "KEEP #{start}..#{orig_end} rejected: tool call in #{cursor} has result #{r_idx} outside compacted range"
                                 ));
@@ -478,6 +497,26 @@ fn close_keep_range(
 
 fn msg_tokens(msg: &Value) -> u64 {
     crate::window::weigh(msg).max(1)
+}
+
+/// Coalesce kept indices into contiguous spans with uniform survival count, then sort by
+/// `(survived DESC, start ASC)` so the most-frequently-kept anchors stay locked at the front of the prefix.
+fn coalesce_and_rank_spans(indices: &BTreeSet<u64>, prev_survival: &HashMap<u64, u32>) -> (Vec<(u64, u64)>, Vec<u32>) {
+    let mut ranked: Vec<(u64, u64, u32)> = Vec::new();
+    for &i in indices {
+        let surv = prev_survival.get(&i).map(|s| s.saturating_add(1)).unwrap_or(1);
+        if let Some(last) = ranked.last_mut() {
+            if i == last.1 + 1 && last.2 == surv {
+                last.1 = i;
+                continue;
+            }
+        }
+        ranked.push((i, i, surv));
+    }
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let spans = ranked.iter().map(|&(a, b, _)| (a, b)).collect();
+    let survs = ranked.iter().map(|&(_, _, s)| s).collect();
+    (spans, survs)
 }
 
 fn unique_slug(used: &mut HashSet<String>, base: &str) -> String {
@@ -513,20 +552,6 @@ pub fn strip_directive_lines(summary: &str) -> String {
     out.join("\n")
 }
 
-fn coalesce_spans(indices: &BTreeSet<u64>) -> Vec<(u64, u64)> {
-    let mut spans: Vec<(u64, u64)> = Vec::new();
-    for &i in indices {
-        if let Some(last) = spans.last_mut() {
-            if i == last.1 + 1 {
-                last.1 = i;
-                continue;
-            }
-        }
-        spans.push((i, i));
-    }
-    spans
-}
-
 fn format_expires(expires_ms: u64, now_ms: u64) -> String {
     if expires_ms == 0 {
         return "never".to_string();
@@ -548,6 +573,8 @@ pub fn process_refocus_plan(
     now_ms: u64,
     keep_tokens_override: Option<u64>,
     pending_call_ids: &[String],
+    prev_kept: &[(u64, u64)],
+    prev_survived: &[u32],
 ) -> PlanResult {
     let mut directives: Vec<PlanDirective> = Vec::new();
     let mut note_lines: Vec<String> = Vec::new();
@@ -576,7 +603,7 @@ pub fn process_refocus_plan(
     }
 
     if directives.is_empty() && plan_notes.is_empty() {
-        return PlanResult { summary: summary.to_string(), kept: Vec::new(), kept_tokens: 0, artifacts_saved: 0, rejected_count: 0 };
+        return PlanResult { summary: summary.to_string(), kept: Vec::new(), kept_survived: Vec::new(), kept_tokens: 0, artifacts_saved: 0, rejected_count: 0 };
     }
 
     let notes_text = note_lines.join("\n").trim().to_string();
@@ -596,6 +623,13 @@ pub fn process_refocus_plan(
 
     let (call_at, results_of) = tool_call_index(history);
     let pending_set: HashSet<&str> = pending_call_ids.iter().map(String::as_str).collect();
+    let mut prev_survival: HashMap<u64, u32> = HashMap::new();
+    for (idx_s, &(a, b)) in prev_kept.iter().enumerate() {
+        let s = prev_survived.get(idx_s).copied().unwrap_or(1);
+        for i in a..=b {
+            prev_survival.insert(i, s);
+        }
+    }
     let mut kept_set: BTreeSet<u64> = BTreeSet::new();
     let mut kept_tokens: u64 = 0;
 
@@ -615,14 +649,14 @@ pub fn process_refocus_plan(
                 }
             }
             PlanDirective::Keep { start, end } => {
-                if start < from || end >= keep_from || (end as usize) >= history.len() {
+                if !keep_range_valid(start, end, from, keep_from, history.len(), prev_kept) {
                     plan_notes.push(format!(
                         "KEEP #{start}..#{end} rejected: outside compacted transcript #{from}..#{}",
                         keep_from.saturating_sub(1)
                     ));
                     continue;
                 }
-                let (closed_end, extended) = match close_keep_range(start, end, from, keep_from, history, &call_at, &results_of, &pending_set) {
+                let (closed_end, extended) = match close_keep_range(start, end, from, keep_from, history, &call_at, &results_of, &pending_set, prev_kept) {
                     Ok(v) => v,
                     Err(e) => {
                         plan_notes.push(e);
@@ -905,7 +939,8 @@ pub fn process_refocus_plan(
         out = out.trim_end().to_string();
     }
 
-    PlanResult { summary: out, kept: coalesce_spans(&kept_set), kept_tokens, artifacts_saved, rejected_count }
+    let (kept, kept_survived) = coalesce_and_rank_spans(&kept_set, &prev_survival);
+    PlanResult { summary: out, kept, kept_survived, kept_tokens, artifacts_saved, rejected_count }
 }
 
 /// Backwards-compatible wrapper returning only the rewritten summary text.
@@ -919,7 +954,7 @@ pub fn process_compaction_artifacts(
     summary: &str,
     now_ms: u64,
 ) -> String {
-    process_refocus_plan(cfg, agent, compaction_gen, from, keep_from, history, summary, now_ms, None, &[]).summary
+    process_refocus_plan(cfg, agent, compaction_gen, from, keep_from, history, summary, now_ms, None, &[], &[], &[]).summary
 }
 
 #[cfg(test)]
@@ -995,8 +1030,9 @@ mod tests {
         ];
         // KEEP 1..1 should extend to 1..2 (tool pair closure); KEEP 2..2 alone should be rejected
         let summary = "KEEP 1..1 | need call\nKEEP 2..2 | lone result\nSLICE snip 0:L2-3,0:C0-5 | review: check lines\nDROP 3..3 | done\nNotes.";
-        let res = process_refocus_plan(&cfg, "agent-s", 1, 0, 4, &history, summary, 1000, None, &[]);
+        let res = process_refocus_plan(&cfg, "agent-s", 1, 0, 4, &history, summary, 1000, None, &[], &[], &[]);
         assert_eq!(res.kept, vec![(1, 2)], "KEEP 1..1 extended to include tool result 2");
+        assert_eq!(res.kept_survived, vec![1]);
         assert!(res.summary.contains("extended to #1..#2"), "{}", res.summary);
         assert!(res.summary.contains("tool result #2 without its assistant call"), "{}", res.summary);
         let md = std::fs::read_to_string(tmp.path().join("threads/agent-s/compaction-artifacts/g1-snip.md")).unwrap();
@@ -1006,13 +1042,13 @@ mod tests {
 
         // Pending call in KEEP must be rejected; DROP TABLE prose and fenced code blocks must stay in notes; Some(0) disables KEEP
         let prose = "KEEP 1..1 | pending call\nDROP TABLE users;\n```sql\nKEEP 0..0 | inside fence\n```\nFinal note.";
-        let res2 = process_refocus_plan(&cfg, "agent-s", 2, 0, 4, &history, prose, 2000, None, &["c1".to_string()]);
+        let res2 = process_refocus_plan(&cfg, "agent-s", 2, 0, 4, &history, prose, 2000, None, &["c1".to_string()], &[], &[]);
         assert!(res2.kept.is_empty(), "pending call KEEP rejected: {:?}", res2.kept);
         assert!(res2.summary.contains("pending tool call 'c1'"), "{}", res2.summary);
         assert!(res2.summary.contains("DROP TABLE users;"), "prose preserved: {}", res2.summary);
         assert!(res2.summary.contains("KEEP 0..0 | inside fence"), "fenced block preserved: {}", res2.summary);
 
-        let res3 = process_refocus_plan(&cfg, "agent-s", 3, 0, 4, &history, "KEEP 0..0 | disabled\nNotes.", 3000, Some(0), &[]);
+        let res3 = process_refocus_plan(&cfg, "agent-s", 3, 0, 4, &history, "KEEP 0..0 | disabled\nNotes.", 3000, Some(0), &[], &[], &[]);
         assert!(res3.kept.is_empty(), "Some(0) disables KEEP");
     }
 }

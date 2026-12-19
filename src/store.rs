@@ -121,9 +121,12 @@ pub struct Compaction {
     pub memory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duties: Option<String>,
-    /// History ranges `(start, end)` (inclusive) kept verbatim in the live view between the notes and the tail.
+    /// History ranges `(start, end)` (inclusive) kept verbatim right after the system prefix, ordered by `(survived DESC, start ASC)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<(u64, u64)>,
+    /// Parallel survival count for each entry in `kept` (how many consecutive refocuses it has survived; 1 = newly kept).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_survived: Vec<u32>,
 }
 
 /// A preloaded expert: two messages (documents read, acknowledgement) a thread may start from, after the
