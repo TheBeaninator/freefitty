@@ -79,6 +79,8 @@ const REPEAT_WARN: usize = 3;
 const NOTE: &str = "[FreeFitty]";
 /// Turns cut off at the output limit with no whole tool call that a slice answers with a note and goes on.
 const CUT_OFF_ROUNDS: usize = 2;
+/// Empty replies (no text, no tool call) that a slice answers with a note and goes on.
+const SILENT_ROUNDS: usize = 2;
 
 pub fn tokens(v: &[Value]) -> u64 {
     v.iter().map(window::weigh).sum()
@@ -525,6 +527,7 @@ impl Engine {
         let mut rounds = 0;
         let mut recut = false;
         let mut cut_off = 0;
+        let mut silent = 0;
         let mut waits_for_event = false;
         // set when the repeat guard ends the thread: what its reader is told
         let mut ended: Option<String> = None;
@@ -613,6 +616,20 @@ impl Engine {
                 cut_off += 1;
                 tracing::warn!("{thread}: the reply hit the output limit ({} tokens) with no whole tool call; asking it to go on in smaller calls", self.cfg.max_output_tokens);
                 let note = json!({"role": "user", "content": format!("{NOTE} Your reply reached the output limit ({} tokens) and was cut off; a tool call in it was lost. Go on from where you were, keeping each tool call well under the limit: write a long file in parts (write_file the first part, then add the rest with further calls).", self.cfg.max_output_tokens)});
+                new_messages.push(note.clone());
+                let mut msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                msgs.push(assistant);
+                msgs.push(note);
+                body["messages"] = Value::Array(msgs);
+                continue;
+            }
+            // an empty reply (no text, no tool call) is not an answer: the model said nothing at all. A node that
+            // answers a tool result with finish_reason "stop" and an empty message ends the slice there, and the
+            // thread stops without a word (card a45278385e, 2026-12-18: four such turns in a row). Say so and go on.
+            if calls.is_empty() && turn.finish_reason.as_deref() != Some("length") && assistant.get("content").and_then(|c| c.as_str()).is_none_or(|t| t.trim().is_empty()) && silent < SILENT_ROUNDS {
+                silent += 1;
+                tracing::warn!("{thread}: the model answered with an empty reply (no text, no tool call); asking it to go on");
+                let note = json!({"role": "user", "content": format!("{NOTE} Your reply was empty: no text and no tool call. Go on with the work: call a tool, or answer in text.")});
                 new_messages.push(note.clone());
                 let mut msgs = body["messages"].as_array().cloned().unwrap_or_default();
                 msgs.push(assistant);

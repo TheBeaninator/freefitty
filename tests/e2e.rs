@@ -97,6 +97,15 @@ async fn completions(State(m): State<Arc<FakeModel>>, Json(body): Json<Value>) -
         // a generation that takes its time: the operator cancels it
         tokio::time::sleep(Duration::from_secs(20)).await;
     }
+    if last["role"] == "user" && (content.starts_with("silent") || content.starts_with("[FreeFitty] Your reply was empty")) {
+        // an empty reply (no text, no tool call) with finish_reason stop: told so twice, then it answers
+        let notes = msgs.iter().filter(|m| m["content"].as_str().is_some_and(|c| c.starts_with("[FreeFitty] Your reply was empty"))).count();
+        let forever = msgs.iter().any(|m| m["content"].as_str() == Some("silent forever"));
+        if notes < 2 || forever {
+            return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant", "content": "", "reasoning_content": "\n"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100}})));
+        }
+        return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant", "content": format!("answered after {notes} notes")}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100}})));
+    }
     if last["role"] == "user" && (content.starts_with("cutoff") || content.starts_with("[FreeFitty] Your reply reached the output limit")) {
         // a write_file call too long for the output limit: cut off twice, then written in parts
         let notes = msgs.iter().filter(|m| m["content"].as_str().is_some_and(|c| c.starts_with("[FreeFitty] Your reply reached"))).count();
@@ -374,9 +383,12 @@ async fn turns_sleeps_tools_and_dead_letters() {
     let out = api.output(&t, 10).await.expect("a reply");
     assert!(out["text"].as_str().unwrap().starts_with("done: Error: there is no tool named \"no_such_tool\""), "{out}");
 
-    // a turn with nothing in it produces no reply
+    // a turn with nothing in it: the model is told twice its reply was empty, then it answers
+    let before = h.model.calls.load(Ordering::Relaxed);
     api.say("nothing", Some(&t)).await;
-    assert!(api.output(&t, 2).await.is_none());
+    let out = api.output(&t, 10).await.expect("the reply after two notes");
+    assert_eq!(out["text"], "answered after 2 notes");
+    assert_eq!(h.model.calls.load(Ordering::Relaxed), before + 3, "one call, two notes, then the answer");
 
     // the model fails: three attempts, then a dead letter and an error reply; redrive after it recovers
     h.model.fail.store(true, Ordering::Relaxed);
@@ -1571,6 +1583,25 @@ async fn a_reply_cut_off_mid_call_goes_on_in_the_same_slice() {
     let out = api.output("thread-cut2", 10).await.expect("a reply");
     assert!(out["text"].as_str().unwrap().ends_with("writing the file (2)"), "{out}");
     assert_eq!(h.model.calls.load(Ordering::Relaxed), 6);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_reply_goes_on_in_the_same_slice() {
+    let h = harness().await;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    // empty twice, told so each time, then answered: one slice, three model calls
+    api.say("silent", Some("thread-silent")).await;
+    let out = api.output("thread-silent", 10).await.expect("a reply");
+    assert!(out["text"].as_str().unwrap().ends_with("answered after 2 notes"), "{out}");
+    assert_eq!(h.model.calls.load(Ordering::Relaxed), 3);
+    // a model that never speaks gets two notes, then the slice ends as before
+    api.say("silent forever", Some("thread-silent2")).await;
+    let t0 = std::time::Instant::now();
+    while h.model.calls.load(Ordering::Relaxed) < 6 && t0.elapsed() < Duration::from_secs(10) { tokio::time::sleep(Duration::from_millis(50)).await; }
+    assert_eq!(h.model.calls.load(Ordering::Relaxed), 6);
+    assert!(api.output("thread-silent2", 1).await.is_none(), "an empty reply is not an answer");
     r.shutdown().await;
 }
 
