@@ -217,6 +217,12 @@ pub struct Config {
     /// compact_summary_tokens + this, so a long think cannot leave the notes no room.
     #[serde(default = "d_reasoning_tokens")]
     pub compact_reasoning_tokens: u64,
+    /// Max plan directives (KEEP / ARTIFACT / SLICE / DROP) processed per refocus.
+    #[serde(default = "d_max_directives")]
+    pub compact_max_directives: usize,
+    /// Token budget (bytes / 4 estimate) for KEEP spans per refocus; 0 = compact_at_tokens / 4 (or 8192 when compact_at_tokens is 0).
+    #[serde(default)]
+    pub compact_keep_tokens: u64,
     /// Seconds before an accepted-but-unanswered external RAP tool call is failed as orphaned (0 = disabled).
     #[serde(default = "d_pending_tool_timeout_s")]
     pub pending_tool_timeout_s: u64,
@@ -379,6 +385,7 @@ fn d_artifact_ttl_days() -> u64 { 7 }
 fn d_artifact_keep_gens() -> usize { 3 }
 fn d_summary_tokens() -> u64 { 2048 }
 fn d_reasoning_tokens() -> u64 { 8192 }
+fn d_max_directives() -> usize { 16 }
 fn d_pending_tool_timeout_s() -> u64 { 180 }
 fn d_pending_job_timeout_s() -> u64 { 3600 }
 fn d_scale() -> f64 { 1.3 }

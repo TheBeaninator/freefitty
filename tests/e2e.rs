@@ -16,6 +16,8 @@ struct FakeModel {
     cut_notes: AtomicBool,
     /// a reasoning model: thinking before the notes costs this many tokens of the request's max_tokens (0: none)
     think_tokens: std::sync::atomic::AtomicU64,
+    /// optional verbatim refocus reply (for testing KEEP/SLICE/ARTIFACT plans)
+    refocus_reply: std::sync::Mutex<Option<String>>,
     /// the next /steer answers after 3 s (a slice is cancelled while it checks a commission's steering)
     slow_steer: AtomicBool,
     bodies: std::sync::Mutex<Vec<Value>>,
@@ -74,6 +76,9 @@ async fn completions(State(m): State<Arc<FakeModel>>, Json(body): Json<Value>) -
         if think > 0 && body["max_tokens"].as_u64().unwrap_or(0) <= think {
             // the thinking used the whole cap: no notes, finish_reason length, as the real node answered
             return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant", "content": "", "reasoning_content": "hmm ".repeat(2000)}, "finish_reason": "length"}], "usage": {"prompt_tokens": 1}})));
+        }
+        if let Some(custom) = m.refocus_reply.lock().unwrap().take() {
+            return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant", "content": custom}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 42}})));
         }
         let cut = m.cut_notes.swap(false, Ordering::Relaxed);
         let text = format!("NOTES over {} messages{}{}", msgs.len() - 1, focus.map(|f| format!(" focus={f}")).unwrap_or_default(), if cut { " (cut" } else { "" });
@@ -273,7 +278,7 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    let model = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
+    let model = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), refocus_reply: std::sync::Mutex::new(None), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
     let model_url = serve(Router::new().route("/health", get(health)).route("/v1/chat/completions", post(completions)).route("/cache/export", post(export)).route("/cache/import", post(import)).route("/cache/probe", post(probe)).route("/steer", get(steer_list)).with_state(model.clone())).await;
     let tools = Arc::new(FakeTools { base: String::new(), invocations: AtomicUsize::new(0) });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1196,7 +1201,7 @@ async fn strixfold_health(State(m): State<Arc<FakeModel>>) -> Json<Value> {
 async fn a_goldfish_of_a_model_expert_runs_only_on_nodes_serving_that_model() {
     let mut h = harness().await;
     // a second node the way StrixFold answers: its own /health shape, no cache routes, another model
-    let sf = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
+    let sf = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), refocus_reply: std::sync::Mutex::new(None), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
     let sf_url = serve(Router::new().route("/health", get(strixfold_health)).route("/v1/chat/completions", post(completions)).with_state(sf.clone())).await;
     h.cfg.nodes.push(sf_url.clone());
     h.cfg.node_meta.insert(sf_url.clone(), freefitty::config::NodeMeta { model: Some("dsv41".into()), context_length: Some(131072), grant: Some(false), shared_messages: Some(true), ..Default::default() });
@@ -1459,7 +1464,7 @@ async fn a_persona_needs_its_vector_on_every_node() {
     h.cfg.commission_steer = true;
     *h.model.steer_list.lock().unwrap() = Some(json!({"vectors": [{"name": "villain24", "layer": 24}]}));
     // a second node that holds no vectors: villain24 is not on every node
-    let other = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(2), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(Some(json!({"vectors": []}))), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
+    let other = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(2), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), refocus_reply: std::sync::Mutex::new(None), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(Some(json!({"vectors": []}))), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
     let other_url = serve(Router::new().route("/health", get(health)).route("/steer", get(steer_list)).with_state(other.clone())).await;
     h.cfg.nodes.push(other_url);
     let r = freefitty::start(h.cfg.clone()).await.unwrap();
@@ -2355,5 +2360,113 @@ async fn refocus_thinking_has_its_own_headroom_beside_the_notes() {
         .filter(|b| b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().is_some_and(|c| c.starts_with("Stop working and refocus")))
         .map(|b| b["max_tokens"].as_u64().unwrap()).collect();
     assert_eq!(caps, vec![h.cfg.compact_summary_tokens + h.cfg.compact_reasoning_tokens], "one refocus request, capped at notes + thinking");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refocus_plan_keep_slice_table_budgets_and_pending_calls() {
+    let mut h = harness().await;
+    let ws = tempfile::tempdir().unwrap();
+    h.cfg.compaction = true;
+    h.cfg.compact_at_tokens = 0;
+    h.cfg.compact_keep_messages = 2;
+    h.cfg.compact_artifacts = true;
+    h.cfg.workspace_dir = Some(ws.path().to_path_buf());
+    h.cfg.compact_keep_tokens = 500;
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+
+    // 1 + 2 + 4 + 6: KEEP middle range, SLICE L/C/R, ARTIFACT, and out-of-range + malformed rejections
+    let t = "refocus-plan-1";
+    api.say("alpha\nbeta\ngamma\ndelta", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    api.say("middle-secret-fact", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    api.say("turn-three", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    api.say("turn-four", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    // history: 0(user alpha..), 1(asst), 2(user middle-secret-fact), 3(asst), 4(user turn-three), 5(asst), 6(user turn-four), 7(asst)
+    // keep_from = 6 (tail = 6..7); folded = 0..=5
+    *h.model.refocus_reply.lock().unwrap() = Some(
+        "KEEP 2..3 | preserve middle exchange\n\
+         SLICE snip 0:L2-3,0:C0-5 | review: verify beta-gamma\n\
+         ARTIFACT whole 4..4 | review: check turn three\n\
+         KEEP 5..7 | out of range\n\
+         KEEP badrange | malformed\n\
+         DROP 1..1 | done\n\
+         Refocus summary notes.".to_string()
+    );
+    api.post(&format!("/threads/{t}/compact"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // Inspect the live view sent on the next turn
+    h.model.bodies.lock().unwrap().clear();
+    api.say("after-plan", Some(t)).await;
+    api.output(t, 10).await.unwrap();
+    let bodies = h.model.bodies.lock().unwrap().clone();
+    let last_req = bodies.last().expect("next turn sent to model");
+    let msgs = last_req["messages"].as_array().unwrap();
+    let notes_msg = msgs.iter().find(|m| m["role"] == "assistant" && m["content"].as_str().is_some_and(|c| c.contains("Refocus summary notes."))).expect("notes in view");
+    let notes_txt = notes_msg["content"].as_str().unwrap();
+    assert!(notes_txt.contains("### Artifacts"), "{notes_txt}");
+    assert!(notes_txt.contains("| snip |"), "{notes_txt}");
+    assert!(notes_txt.contains("| whole |"), "{notes_txt}");
+    assert!(notes_txt.contains("### Plan notes"), "{notes_txt}");
+    assert!(notes_txt.contains("outside compacted transcript"), "{notes_txt}");
+    assert!(notes_txt.contains("invalid KEEP range"), "{notes_txt}");
+
+    // Kept middle messages appear in order between notes and tail
+    let all_text: Vec<&str> = msgs.iter().filter_map(|m| m["content"].as_str()).collect();
+    let notes_pos = all_text.iter().position(|c| c.contains("Refocus summary notes.")).unwrap();
+    let marker_pos = all_text.iter().position(|c| c.contains("[kept msgs #2..#3")).unwrap();
+    let kept_pos = all_text.iter().position(|c| *c == "middle-secret-fact").unwrap();
+    let tail_pos = all_text.iter().position(|c| *c == "turn-four").unwrap();
+    assert!(notes_pos < marker_pos && marker_pos < kept_pos && kept_pos < tail_pos, "order: {notes_pos} < {marker_pos} < {kept_pos} < {tail_pos}");
+    // Folded message 0 is not in live messages
+    assert!(!all_text.iter().any(|c| *c == "alpha\nbeta\ngamma\ndelta"));
+
+    // Verify slice file bytes on disk
+    let snip_md = std::fs::read_to_string(ws.path().join("threads/refocus-plan-1/compaction-artifacts/g1-snip.md")).unwrap();
+    assert!(snip_md.contains("beta\ngamma"), "{snip_md}");
+    assert!(snip_md.contains("alpha"), "{snip_md}");
+    assert!(!snip_md.contains("delta"), "{snip_md}");
+
+    // 3 + 7: Pending tool call + KEEP in the same refocus (stubs placed after kept spans, right before tail)
+    let t2 = "refocus-plan-pending";
+    for i in 0..3 {
+        api.say(&format!("prep {i}"), Some(t2)).await;
+        api.output(t2, 10).await.unwrap();
+    }
+    api.say("echo slow", Some(t2)).await;
+    api.output(t2, 10).await.unwrap();
+    *h.model.refocus_reply.lock().unwrap() = Some("KEEP 0..1 | keep first turn\nPending notes.".to_string());
+    api.say("refocus while pending", Some(t2)).await;
+    let _ = api.output(t2, 10).await.unwrap();
+    let out2 = api.output(t2, 10).await.unwrap();
+    assert!(out2["text"].as_str().unwrap().starts_with("done: Refocused"), "{out2}");
+
+    // 5: Budget cap (many directives > 16 and keep_tokens exceeded) still completes
+    let t3 = "refocus-plan-budget";
+    for i in 0..5 {
+        api.say(&format!("big-{i}-{}", "x".repeat(400)), Some(t3)).await;
+        api.output(t3, 10).await.unwrap();
+    }
+    let mut many = String::new();
+    for i in 0..20 {
+        many.push_str(&format!("KEEP {i}..{i} | cap test\n"));
+    }
+    many.push_str("Budget notes.");
+    *h.model.refocus_reply.lock().unwrap() = Some(many);
+    api.post(&format!("/threads/{t3}/compact"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let th3 = api.get(&format!("/threads/{t3}")).await;
+    assert_eq!(th3["compaction"]["count"], 1, "refocus completed despite over-budget plan: {th3}");
+
+    // 6b: Old Compaction JSON without `kept` deserializes cleanly
+    let old_json = r#"{"from":2,"summary":"old","at_ms":1,"summarized":2,"tokens_before":100}"#;
+    let old: serde_json::Value = serde_json::from_str(old_json).unwrap();
+    assert!(old.get("kept").is_none());
+
     r.shutdown().await;
 }

@@ -180,8 +180,20 @@ pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending
             + &c.duties.as_deref().map(|d| format!("\n[Your standing duties as of this refocus:]\n{d}")).unwrap_or_default();
         v.push(json!({"role": "user", "content": format!("[Refocus. The conversation so far is replaced by your notes, which follow.{focus}]{memory}")}));
         let mut notes = json!({"role": "assistant", "content": c.summary});
-        if !stubs.is_empty() && from == low { notes["tool_calls"] = Value::Array(stubs.clone()); stubs_placed = true; }
+        if !stubs.is_empty() && from == low && c.kept.is_empty() { notes["tool_calls"] = Value::Array(stubs.clone()); stubs_placed = true; }
         v.push(notes);
+        if from == low && !c.kept.is_empty() {
+            for &(a, b) in &c.kept {
+                let a = (a as usize).min(low);
+                let b = (b as usize).min(low.saturating_sub(1));
+                if a <= b && b < history.len() {
+                    v.push(json!({"role": "user", "content": format!("[kept msgs #{a}..#{b} of the earlier conversation]")}));
+                    for msg in &history[a..=b] {
+                        v.push(msg.clone());
+                    }
+                }
+            }
+        }
     }
     if from > low {
         let resident: Vec<u64> = meta.resident.iter().copied().filter(|&i| (i as usize) < from).collect();
@@ -1164,7 +1176,9 @@ impl Engine {
         }
         let mut instruction = self.compact_prompt.clone();
         if self.cfg.compact_artifacts && self.cfg.workspace_dir.is_some() {
-            instruction.push_str(&format!("\n\nMessages being compacted (valid ARTIFACT indices): #{from}..#{}", keep_from.saturating_sub(1)));
+            instruction.push_str(&format!("\n\nMessages being compacted (valid KEEP/ARTIFACT/SLICE indices): #{from}..#{}", keep_from.saturating_sub(1)));
+        } else {
+            instruction.push_str(&format!("\n\nMessages being compacted (valid KEEP indices): #{from}..#{}", keep_from.saturating_sub(1)));
         }
         if let Some(f) = &focus { instruction.push_str(&format!("\n\nThe focal point to write around: {f}")); }
         let awaited: Vec<String> = meta.pending.iter().map(|p| format!("{} ({})", p.id, p.name)).collect();
@@ -1188,6 +1202,9 @@ impl Engine {
         }
         let mut truncated = false;
         let mut summary = String::new();
+        let mut last_completion_tokens: Option<u64> = None;
+        let mut last_reasoning_tokens: Option<u64> = None;
+        let mut last_reasoning_chars: usize = 0;
         for attempt in 0..2 {
             let turn = match self.router.chat(Some(thread), meta.node.as_deref(), &body).await {
                 Ok(t) => t,
@@ -1202,11 +1219,13 @@ impl Engine {
                 }
                 Err(ChatError::Rejected(e)) => return Ok(Refocused::Failed(format!("refocus: the node refused the request: {e}"))),
             };
+            last_completion_tokens = turn.completion_tokens;
+            last_reasoning_tokens = turn.reasoning_tokens;
+            last_reasoning_chars = turn.message.get("reasoning_content").or(turn.message.get("reasoning")).and_then(|r| r.as_str()).map(|r| r.len()).unwrap_or(0);
             let content = turn.message.get("content").and_then(|c| c.as_str()).unwrap_or("").trim().to_owned();
             if content.is_empty() {
                 let calls = turn.message.get("tool_calls").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0);
-                let reasoning = turn.message.get("reasoning_content").or(turn.message.get("reasoning")).and_then(|r| r.as_str()).map(|r| r.len()).unwrap_or(0);
-                return Ok(Refocused::Failed(format!("refocus: the model wrote no notes (finish_reason {:?}, {calls} tool call(s), {reasoning} chars of reasoning)", turn.finish_reason)));
+                return Ok(Refocused::Failed(format!("refocus: the model wrote no notes (finish_reason {:?}, {calls} tool call(s), {last_reasoning_chars} chars of reasoning)", turn.finish_reason)));
             }
             // the cap now also covers the model's thinking, so a finish_reason of "length" is not the only sign of notes past
             // their budget: measure them (about four characters a token) and ask again at half length the same way
@@ -1229,12 +1248,15 @@ impl Engine {
         let now = now_ms();
         let agent = crate::workspace::Workspace::agent_of(&self.store, thread);
         let compaction_gen = (meta.compactions.len() as u64) + 1;
-        let summary = crate::compact_artifacts::process_compaction_artifacts(
+        let plan = crate::compact_artifacts::process_refocus_plan(
             &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now,
         );
-        let c = Compaction { from: keep_from, summary, focus, at_ms: now, summarized: keep_from - from, tokens_before: est, truncated, memory, duties };
+        let c = Compaction { from: keep_from, summary: plan.summary, focus, at_ms: now, summarized: keep_from - from, tokens_before: est, truncated, memory, duties, kept: plan.kept };
         self.store.compact(thread, &c)?;
-        tracing::info!("{thread}: refocused at {keep_from} ({} messages folded, ~{est} tokens before{})", c.summarized, if truncated { ", notes truncated" } else { "" });
+        tracing::info!(
+            "{thread}: refocused at {keep_from} ({} messages folded, {} kept spans, ~{est} tokens before, completion={:?} reasoning={:?} reasoning_chars={last_reasoning_chars}{})",
+            c.summarized, c.kept.len(), last_completion_tokens, last_reasoning_tokens, if truncated { ", notes truncated" } else { "" }
+        );
         Ok(Refocused::Done(c))
     }
 }
@@ -1570,7 +1592,7 @@ mod tests {
         ];
         let mut meta = ThreadMeta::default();
         assert_eq!(live_view(&prefix, &meta, &history, &pending, 0).len(), 4);
-        meta.compactions.push(Compaction { from: 1, summary: "notes".into(), focus: Some("f".into()), at_ms: 0, summarized: 1, tokens_before: 0, truncated: false, memory: None, duties: None });
+        meta.compactions.push(Compaction { from: 1, summary: "notes".into(), focus: Some("f".into()), at_ms: 0, summarized: 1, tokens_before: 0, truncated: false, memory: None, duties: None, kept: Vec::new() });
         let v = live_view(&prefix, &meta, &history, &pending, 0);
         assert_eq!(v.len(), 1 + 2 + 2);
         assert_eq!(v[2]["content"], "notes");

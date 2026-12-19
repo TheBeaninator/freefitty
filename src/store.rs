@@ -121,6 +121,9 @@ pub struct Compaction {
     pub memory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duties: Option<String>,
+    /// History ranges `(start, end)` (inclusive) kept verbatim in the live view between the notes and the tail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<(u64, u64)>,
 }
 
 /// A preloaded expert: two messages (documents read, acknowledgement) a thread may start from, after the

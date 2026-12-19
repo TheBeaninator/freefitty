@@ -204,6 +204,8 @@ pub struct Turn {
     pub node: String,
     pub prompt_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
     pub finish_reason: Option<String>,
     /// How long the turn waited for a free slot before its request went out.
     pub waited_ms: u64,
@@ -989,6 +991,8 @@ fn parse_turn(v: &Value, url: String) -> Result<Turn, String> {
         node: url,
         prompt_tokens: usage.and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_u64()),
         cached_tokens: usage.and_then(|u| u.pointer("/prompt_tokens_details/cached_tokens")).and_then(|v| v.as_u64()),
+        completion_tokens: usage.and_then(|u| u.get("completion_tokens")).and_then(|v| v.as_u64()),
+        reasoning_tokens: usage.and_then(|u| u.pointer("/completion_tokens_details/reasoning_tokens")).and_then(|v| v.as_u64()),
         waited_ms: 0,
         ran_ms: 0,
     })
