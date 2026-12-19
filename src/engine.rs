@@ -310,7 +310,7 @@ impl Engine {
         let meta = self.store.thread(thread)?.unwrap_or_default();
         let history = self.store.messages(thread)?;
         let p = prefix(&self.system, &self.store, &meta)?;
-        Ok(live_view_opts(&p, &meta, &history, &meta.pending, self.page_min(), self.cfg.append_only_recall))
+        Ok(live_view_opts(&p, &meta, &history, &meta.pending, self.page_min_for(&meta), self.cfg.append_only_recall))
     }
 
     async fn run(&self, thread: &str, batch: &[(u64, Event)]) -> anyhow::Result<Outcome> {
@@ -456,7 +456,7 @@ impl Engine {
         let mut asked = 0usize;
 
         // ---- refocus -----------------------------------------------------------------------------
-        let mut view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min(), self.cfg.append_only_recall);
+        let mut view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min_for(&meta), self.cfg.append_only_recall);
         let mut est = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
         if self.cfg.compaction && (refocus.is_some() || (self.cfg.compact_at_tokens > 0 && est > self.cfg.compact_at_tokens)) {
             let focus = refocus.clone().flatten();
@@ -465,7 +465,7 @@ impl Engine {
                     meta.window_from = c.from;
                     meta.compactions.push(c);
                     meta.node = None;
-                    view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min(), self.cfg.append_only_recall);
+                    view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min_for(&meta), self.cfg.append_only_recall);
                     est = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
                     if self.cfg.compact_at_tokens > 0 && est > self.cfg.compact_at_tokens {
                         tracing::warn!("{thread}: still ~{est} tokens after refocusing (the kept tail or the new messages are large)");
@@ -493,7 +493,7 @@ impl Engine {
             if let Some(to) = window::page_advance(&history, from, meta.paged_before as usize, boundary, self.cfg.page_results_min_bytes, self.cfg.page_results_batch, &meta.pinned) {
                 let n = (from.max(meta.paged_before as usize)..to).filter(|&i| window::pageable(&history, i, self.cfg.page_results_min_bytes, &meta.pinned)).count();
                 meta.paged_before = to as u64;
-                view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min(), self.cfg.append_only_recall);
+                view = live_view_opts(&prefix, &meta, &history, &pending_at_start, self.page_min_for(&meta), self.cfg.append_only_recall);
                 let before = est;
                 est = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
                 tracing::info!("{thread}: paged {n} tool results below #{to} (view ~{before} -> ~{est} tokens)");
@@ -509,6 +509,12 @@ impl Engine {
         // ---- room in the context -----------------------------------------------------------------
         let model = self.model_of(&meta);
         let limit = if self.cfg.max_context_tokens > 0 { self.cfg.max_context_tokens } else { self.router.context_length_for(&model).await.saturating_sub(self.cfg.max_output_tokens) };
+        if limit > 0 && est > limit {
+            if let Some((v, e)) = self.emergency_fit_context(thread, &mut meta, &prefix, &history, &pending_at_start, &defs, &new_messages, view.clone(), est, limit, false).await? {
+                view = v;
+                est = e;
+            }
+        }
         if limit > 0 && est > limit {
             return Ok(Outcome::Fatal(format!("context full: about {est} tokens, the limit is {limit}")));
         }
@@ -566,23 +572,32 @@ impl Engine {
                 // the node says the prompt does not fit. With the window on and the node's own count in the message,
                 // the estimate was wrong: learn the ratio, cut, and send once more; otherwise the thread is done
                 Err(ChatError::Rejected(e)) if is_context_overflow(&e) => {
-                    if self.cfg.window && rounds == 1 && !recut {
-                        if let Some(n) = overflow_count(&e) {
-                            meta.prompt_tokens = n;
-                            meta.prompt_est = sent_est.max(1);
-                            self.scale_hint.store((own_scale(&meta).unwrap_or(1.0) * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
-                            let est = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
-                            tracing::warn!("{thread}: the node counted {n} tokens where the estimate said {sent_est}; recounting at that ratio and cutting");
-                            if let Some((v, _)) = self.window_cut(thread, &mut meta, &prefix, &history, &pending_at_start, &new_messages, est).await {
-                                let mut msgs = v;
-                                msgs.extend(new_messages.iter().cloned());
-                                self.keep_newest_images(&mut meta, &history, &new_messages);
-                                self.fade(&mut msgs, &meta, &history);
-                                body["messages"] = Value::Array(msgs);
-                                recut = true;
-                                rounds -= 1;
-                                continue;
+                    if let Some(n) = overflow_count(&e) {
+                        meta.prompt_tokens = n;
+                        meta.prompt_est = sent_est.max(1);
+                        self.scale_hint.store((own_scale(&meta).unwrap_or(1.0) * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if rounds == 1 && !recut && (self.cfg.window || self.cfg.compaction) {
+                        let est_now = calibrated(tokens(&view) + tokens(&new_messages), self.scale(&meta));
+                        tracing::warn!("{thread}: context overflow ({e}); attempting in-place recovery (calibrated ~{est_now} tokens, limit {limit})");
+                        let recovered = if self.cfg.window {
+                            match self.window_cut(thread, &mut meta, &prefix, &history, &pending_at_start, &new_messages, est_now).await {
+                                Some(pair) => Some(pair),
+                                None => self.emergency_fit_context(thread, &mut meta, &prefix, &history, &pending_at_start, &defs, &new_messages, view.clone(), est_now, limit, self.cfg.compaction).await?,
                             }
+                        } else {
+                            self.emergency_fit_context(thread, &mut meta, &prefix, &history, &pending_at_start, &defs, &new_messages, view.clone(), est_now, limit, true).await?
+                        };
+                        if let Some((v, _)) = recovered {
+                            view = v;
+                            let mut msgs = view.clone();
+                            msgs.extend(new_messages.iter().cloned());
+                            self.keep_newest_images(&mut meta, &history, &new_messages);
+                            self.fade(&mut msgs, &meta, &history);
+                            body["messages"] = Value::Array(msgs);
+                            recut = true;
+                            rounds -= 1;
+                            continue;
                         }
                     }
                     return Ok(Outcome::Fatal(format!("context full: {e}")));
@@ -1185,7 +1200,7 @@ impl Engine {
         let all = self.tools.current().await;
         defs.extend(all.defs.iter().cloned());
         let defs = rap::scope_defs(self.experts.with_tools(defs).await, meta.tools.as_deref(), &all.optin_defs);
-        let mut messages = live_view_opts(&p, &meta, &history, &meta.pending, self.page_min(), self.cfg.append_only_recall);
+        let mut messages = live_view_opts(&p, &meta, &history, &meta.pending, self.page_min_for(&meta), self.cfg.append_only_recall);
         self.fade(&mut messages, &meta, &history);
         let mut body = json!({"model": self.model_of(&meta), "messages": messages, "tools": defs, "max_tokens": self.cfg.max_output_tokens, "stream": false});
         self.steer_into(&mut body, &meta);
@@ -1193,8 +1208,86 @@ impl Engine {
     }
 
     /// The paging size threshold, or 0 while paging is off.
-    fn page_min(&self) -> u64 {
-        if self.cfg.page_results_after_turns > 0 { self.cfg.page_results_min_bytes.max(1) } else { 0 }
+    fn page_min_for(&self, meta: &ThreadMeta) -> u64 {
+        if self.cfg.page_results_after_turns > 0 || meta.paged_before > 0 { self.cfg.page_results_min_bytes.max(1) } else { 0 }
+    }
+
+    /// Emergency context reduction when a thread is about to exceed or just exceeded the node's context limit.
+    /// Runs compaction first (if enabled), then pages older unpinned tool results, then cuts the window as a last
+    /// resort so active threads recover in place instead of being permanently closed.
+    #[allow(clippy::too_many_arguments)]
+    async fn emergency_fit_context(
+        &self,
+        thread: &str,
+        meta: &mut ThreadMeta,
+        prefix: &[Value],
+        history: &[Value],
+        pending: &[PendingCall],
+        defs: &[Value],
+        new_messages: &[Value],
+        mut view: Vec<Value>,
+        mut est: u64,
+        limit: u64,
+        allow_refocus: bool,
+    ) -> anyhow::Result<Option<(Vec<Value>, u64)>> {
+        let orig_tokens = tokens(&view);
+        if allow_refocus && self.cfg.compaction {
+            match self.refocus(thread, meta, &view, history, defs, None, est).await? {
+                Refocused::Done(c) => {
+                    meta.window_from = c.from;
+                    meta.compactions.push(c);
+                    meta.node = None;
+                    view = live_view_opts(prefix, meta, history, pending, self.page_min_for(meta), self.cfg.append_only_recall);
+                    est = calibrated(tokens(&view) + tokens(new_messages), self.scale(meta));
+                    tracing::warn!("{thread}: emergency compaction reduced view to ~{est} tokens (limit {limit})");
+                }
+                Refocused::Nothing | Refocused::Failed(_) | Refocused::Stopping => {}
+            }
+        }
+        if limit == 0 || est > limit {
+            let low = meta.compactions.last().map(|c| c.from as usize).unwrap_or(0);
+            let from = (meta.window_from as usize).max(low).min(history.len());
+            let target_paged = history.len() as u64;
+            if target_paged > meta.paged_before && from < history.len() {
+                let min_bytes = self.cfg.page_results_min_bytes.max(1);
+                let n = (from.max(meta.paged_before as usize)..history.len())
+                    .filter(|&i| window::pageable(history, i, min_bytes, &meta.pinned))
+                    .count();
+                if n > 0 {
+                    meta.paged_before = target_paged;
+                    meta.node = None;
+                    view = live_view_opts(prefix, meta, history, pending, self.page_min_for(meta), self.cfg.append_only_recall);
+                    est = calibrated(tokens(&view) + tokens(new_messages), self.scale(meta));
+                    tracing::warn!("{thread}: emergency paged {n} tool results below #{target_paged} (view now ~{est} tokens, limit {limit})");
+                }
+            }
+        }
+        if limit > 0 && est > limit {
+            let low = meta.compactions.last().map(|c| c.from as usize).unwrap_or(0);
+            let from = (meta.window_from as usize).max(low).min(history.len());
+            let scale = self.scale(meta);
+            let tail_est = calibrated(tokens(&history[from..]), scale);
+            let fixed = est.saturating_sub(tail_est);
+            let target = (limit * 7) / 10;
+            let new_from = window::cut(history, from, target.saturating_sub(fixed), scale);
+            if new_from > from {
+                meta.window_from = new_from as u64;
+                meta.window_cuts += 1;
+                meta.node = None;
+                let mut pins: Vec<u64> = meta.pinned.iter().copied().filter(|&i| (i as usize) < new_from).collect();
+                pins.sort_unstable();
+                pins.dedup();
+                meta.resident = pins.split_off(pins.len().saturating_sub(32));
+                view = live_view_opts(prefix, meta, history, pending, self.page_min_for(meta), self.cfg.append_only_recall);
+                est = calibrated(tokens(&view) + tokens(new_messages), self.scale(meta));
+                tracing::warn!("{thread}: emergency window cut to #{new_from} (view now ~{est} tokens, limit {limit})");
+            }
+        }
+        if tokens(&view) < orig_tokens {
+            Ok(Some((view, est)))
+        } else {
+            Ok(None)
+        }
     }
 
     /// How far over bytes / 4 to count this thread: its own last ratio, else the latest any thread saw, else the
@@ -1234,7 +1327,7 @@ impl Engine {
             let b = window::page_boundary(history, new_from, after) as u64;
             meta.paged_before = meta.paged_before.max(b);
         }
-        let view = live_view_opts(prefix, meta, history, pending, self.page_min(), self.cfg.append_only_recall);
+        let view = live_view_opts(prefix, meta, history, pending, self.page_min_for(meta), self.cfg.append_only_recall);
         let after = calibrated(tokens(&view) + tokens(new_messages), scale);
         tracing::info!("{thread}: paged out messages #{from} to #{} (view ~{est} -> ~{after} tokens, budget {budget}, cut {})", new_from - 1, meta.window_cuts);
         Some((view, after))

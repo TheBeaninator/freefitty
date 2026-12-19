@@ -2614,3 +2614,80 @@ async fn inline_sync_rap_runs_fast_tools_in_same_slice_and_falls_back_on_202() {
 
     r.shutdown().await;
 }
+
+#[tokio::test]
+async fn compaction_without_window_recovers_from_node_context_overflow_400() {
+    use axum::{routing::{get, post}, Json, Router};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_h = calls.clone();
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok", "context_length": 131072, "slots": 4})) }))
+        .route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let calls = calls_h.clone();
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let body_len = serde_json::to_vec(&body["messages"]).unwrap().len();
+                if n == 0 {
+                    // Simulate node returning 400 context_length_exceeded when bytes/4 underestimated tokens
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "the prompt is 148370 tokens; the context holds 131072 (prompt + at least 1 generated token)", "type": "context_length_exceeded"}})),
+                    );
+                }
+                // Compaction summary or recovered retry turn succeeds once messages shrank
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": format!("recovered-len={body_len}")}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5000, "completion_tokens": 10}
+                    })),
+                )
+            }
+        }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let mut h = harness().await;
+    h.cfg.nodes = vec![node_url];
+    h.cfg.window = false;
+    h.cfg.compaction = true;
+    h.cfg.compact_at_tokens = 72000;
+    h.cfg.page_results_after_turns = 0;
+
+    let r = freefitty::start(h.cfg).await.unwrap();
+    let api = Api::new(&r);
+
+    // Seed multi-turn history with bulky tool results so emergency compaction/paging has messages to shrink
+    let big = "x".repeat(4000);
+    let mut seed = vec![
+        json!({"role": "user", "content": "start task"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": big}),
+        json!({"role": "assistant", "content": "noted step 1"}),
+        json!({"role": "user", "content": "step 2"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "run", "arguments": "{}"}}]}),
+        json!({"role": "tool", "tool_call_id": "c2", "content": big}),
+        json!({"role": "assistant", "content": "noted step 2"}),
+    ];
+    r.app.store.commit(freefitty::store::Commit {
+        thread: "ctx-overflow-t1",
+        meta: freefitty::store::ThreadMeta::default(),
+        messages: std::mem::take(&mut seed),
+        done: vec![],
+        done_ids: vec![],
+        replies: vec![],
+        events: vec![],
+        invocations: vec![],
+        new_threads: vec![],
+        run_done: None,
+    }).unwrap();
+
+    api.say("continue", Some("ctx-overflow-t1")).await;
+    let out = api.output("ctx-overflow-t1", 10).await.unwrap();
+    assert!(out["text"].as_str().unwrap_or("").contains("recovered-len="), "expected recovery, got {out}");
+    assert!(calls.load(Ordering::SeqCst) >= 2, "expected retry after 400 overflow");
+    r.shutdown().await;
+}
