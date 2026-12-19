@@ -2416,13 +2416,15 @@ async fn refocus_plan_keep_slice_table_budgets_and_pending_calls() {
     assert!(notes_txt.contains("outside compacted transcript"), "{notes_txt}");
     assert!(notes_txt.contains("invalid KEEP range"), "{notes_txt}");
 
-    // Kept middle messages appear in order between notes and tail
+    // Kept middle messages appear in order between notes and tail, without consecutive user turns
     let all_text: Vec<&str> = msgs.iter().filter_map(|m| m["content"].as_str()).collect();
     let notes_pos = all_text.iter().position(|c| c.contains("Refocus summary notes.")).unwrap();
-    let marker_pos = all_text.iter().position(|c| c.contains("[kept msgs #2..#3")).unwrap();
-    let kept_pos = all_text.iter().position(|c| *c == "middle-secret-fact").unwrap();
+    let kept_pos = all_text.iter().position(|c| c.contains("[kept msgs #2..#3") && c.contains("middle-secret-fact")).unwrap();
     let tail_pos = all_text.iter().position(|c| *c == "turn-four").unwrap();
-    assert!(notes_pos < marker_pos && marker_pos < kept_pos && kept_pos < tail_pos, "order: {notes_pos} < {marker_pos} < {kept_pos} < {tail_pos}");
+    assert!(notes_pos < kept_pos && kept_pos < tail_pos, "order: {notes_pos} < {kept_pos} < {tail_pos}");
+    for win in msgs.windows(2) {
+        assert!(!(win[0]["role"] == "user" && win[1]["role"] == "user"), "consecutive user messages in view: {win:?}");
+    }
     // Folded message 0 is not in live messages
     assert!(!all_text.iter().any(|c| *c == "alpha\nbeta\ngamma\ndelta"));
 
@@ -2463,10 +2465,10 @@ async fn refocus_plan_keep_slice_table_budgets_and_pending_calls() {
     let th3 = api.get(&format!("/threads/{t3}")).await;
     assert_eq!(th3["compaction"]["count"], 1, "refocus completed despite over-budget plan: {th3}");
 
-    // 6b: Old Compaction JSON without `kept` deserializes cleanly
+    // 6b: Old Compaction JSON without `kept` deserializes cleanly into Compaction
     let old_json = r#"{"from":2,"summary":"old","at_ms":1,"summarized":2,"tokens_before":100}"#;
-    let old: serde_json::Value = serde_json::from_str(old_json).unwrap();
-    assert!(old.get("kept").is_none());
+    let old: freefitty::store::Compaction = serde_json::from_str(old_json).unwrap();
+    assert!(old.kept.is_empty());
 
     r.shutdown().await;
 }

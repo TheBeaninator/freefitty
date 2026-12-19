@@ -187,9 +187,23 @@ pub fn live_view(prefix: &[Value], meta: &ThreadMeta, history: &[Value], pending
                 let a = (a as usize).min(low);
                 let b = (b as usize).min(low.saturating_sub(1));
                 if a <= b && b < history.len() {
-                    v.push(json!({"role": "user", "content": format!("[kept msgs #{a}..#{b} of the earlier conversation]")}));
-                    for msg in &history[a..=b] {
-                        v.push(msg.clone());
+                    let marker = format!("[kept msgs #{a}..#{b} of the earlier conversation]");
+                    let mut first = history[a].clone();
+                    if first.get("role").and_then(Value::as_str) == Some("user") {
+                        match first.get_mut("content") {
+                            Some(Value::String(s)) => { *s = format!("{marker}\n{s}"); }
+                            Some(Value::Array(arr)) => { arr.insert(0, json!({"type": "text", "text": marker})); }
+                            _ => { first["content"] = json!(marker); }
+                        }
+                        v.push(first);
+                        for msg in &history[a + 1..=b] {
+                            v.push(msg.clone());
+                        }
+                    } else {
+                        v.push(json!({"role": "user", "content": marker}));
+                        for msg in &history[a..=b] {
+                            v.push(msg.clone());
+                        }
                     }
                 }
             }
@@ -834,9 +848,18 @@ impl Engine {
     /// Stub the images the thread's fade mark says are out of view, in messages whose history part starts at the
     /// view's start.
     fn fade(&self, messages: &mut [Value], meta: &ThreadMeta, history: &[Value]) {
-        let low = meta.compactions.last().map(|c| c.from as usize).unwrap_or(0);
+        let low = meta.compactions.last().map(|c| c.from as usize).unwrap_or(0).min(history.len());
         let from = (meta.window_from as usize).max(low).min(history.len());
-        window::fade_images_before(messages, window::count_images(&history[..from]), meta.images_kept_from);
+        let kept_imgs: u64 = if from == low {
+            meta.compactions.last().map(|c| {
+                c.kept.iter().map(|&(a, b)| {
+                    let a = (a as usize).min(low);
+                    let b = (b as usize).min(low.saturating_sub(1));
+                    if a <= b && b < history.len() { window::count_images(&history[a..=b]) } else { 0 }
+                }).sum()
+            }).unwrap_or(0)
+        } else { 0 };
+        window::fade_images_before(messages, window::count_images(&history[..from]).saturating_sub(kept_imgs), meta.images_kept_from);
     }
 
     /// A person's message (a `User` or `Subscription` event) reached `thread`: with `live_threads` matching it, the
@@ -1231,8 +1254,9 @@ impl Engine {
                 return Ok(Refocused::Failed(format!("refocus: the model wrote no notes (finish_reason {:?}, {calls} tool call(s), {last_reasoning_chars} chars of reasoning)", turn.finish_reason)));
             }
             // the cap now also covers the model's thinking, so a finish_reason of "length" is not the only sign of notes past
-            // their budget: measure them (about four characters a token) and ask again at half length the same way
-            let cut_short = turn.finish_reason.as_deref() == Some("length") || content.len() as u64 / 4 > self.cfg.compact_summary_tokens;
+            // their budget: measure pure notes (without directive lines, ~4 chars/token) and ask again at half length
+            let pure_notes = crate::compact_artifacts::strip_directive_lines(&content);
+            let cut_short = turn.finish_reason.as_deref() == Some("length") || pure_notes.len() as u64 / 4 > self.cfg.compact_summary_tokens;
             summary = content;
             if !cut_short { truncated = false; break; }
             truncated = true;
@@ -1251,14 +1275,17 @@ impl Engine {
         let now = now_ms();
         let agent = crate::workspace::Workspace::agent_of(&self.store, thread);
         let compaction_gen = (meta.compactions.len() as u64) + 1;
+        let pending_ids: Vec<String> = meta.pending.iter()
+            .flat_map(|p| [Some(p.id.clone()), p.provider_call_id.clone()].into_iter().flatten())
+            .collect();
         let plan = crate::compact_artifacts::process_refocus_plan(
-            &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now, keep_tokens,
+            &self.cfg, &agent, compaction_gen, from, keep_from, history, &summary, now, keep_tokens, &pending_ids,
         );
         let c = Compaction { from: keep_from, summary: plan.summary, focus, at_ms: now, summarized: keep_from - from, tokens_before: est, truncated, memory, duties, kept: plan.kept };
         self.store.compact(thread, &c)?;
         tracing::info!(
-            "{thread}: refocused at {keep_from} ({} messages folded, {} kept spans, ~{est} tokens before, completion={:?} reasoning={:?} reasoning_chars={last_reasoning_chars}{})",
-            c.summarized, c.kept.len(), last_completion_tokens, last_reasoning_tokens, if truncated { ", notes truncated" } else { "" }
+            "{thread}: refocused at {keep_from} ({} messages folded, {} kept spans (~{} tok), {} artifacts, {} plan_notes, ~{est} tokens before, completion={:?} reasoning={:?} reasoning_chars={last_reasoning_chars}{})",
+            c.summarized, c.kept.len(), plan.kept_tokens, plan.artifacts_saved, plan.rejected_count, last_completion_tokens, last_reasoning_tokens, if truncated { ", notes truncated" } else { "" }
         );
         Ok(Refocused::Done(c))
     }

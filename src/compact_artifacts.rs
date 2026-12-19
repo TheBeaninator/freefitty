@@ -51,6 +51,12 @@ pub struct PlanResult {
     pub summary: String,
     /// Sorted, disjoint `(start, end)` inclusive history ranges kept verbatim in the live view.
     pub kept: Vec<(u64, u64)>,
+    /// Estimated tokens in `kept` spans.
+    pub kept_tokens: u64,
+    /// Number of ARTIFACT/SLICE files saved in this cut.
+    pub artifacts_saved: usize,
+    /// Number of rejected/skipped/adjusted directive notes.
+    pub rejected_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -136,9 +142,18 @@ fn parse_selector(s: &str) -> Option<Selector> {
     None
 }
 
+fn looks_like_range_directive(rest: &str) -> bool {
+    let tok = rest.split_once('|').map(|(h, _)| h).unwrap_or(rest).trim().split_whitespace().next().unwrap_or("");
+    let starts_num = tok.starts_with('#') || tok.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+    starts_num || rest.contains('|')
+}
+
 fn parse_directive(line: &str) -> Option<PlanDirective> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("KEEP ") {
+        if !looks_like_range_directive(rest) {
+            return None;
+        }
         let head = rest.split_once('|').map(|(h, _)| h).unwrap_or(rest).trim();
         let tok = head.split_whitespace().next().unwrap_or("");
         return match parse_range(tok) {
@@ -150,6 +165,9 @@ fn parse_directive(line: &str) -> Option<PlanDirective> {
         };
     }
     if let Some(rest) = trimmed.strip_prefix("DROP ") {
+        if !looks_like_range_directive(rest) {
+            return None;
+        }
         let head = rest.split_once('|').map(|(h, _)| h).unwrap_or(rest).trim();
         let tok = head.split_whitespace().next().unwrap_or("");
         return match parse_range(tok) {
@@ -413,6 +431,7 @@ fn close_keep_range(
     history: &[Value],
     call_at: &HashMap<String, u64>,
     results_of: &HashMap<String, Vec<u64>>,
+    pending_ids: &HashSet<&str>,
 ) -> Result<(u64, bool), String> {
     let orig_end = end;
     let mut cursor = start;
@@ -432,6 +451,11 @@ fn close_keep_range(
         if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
             for tc in tcs {
                 if let Some(cid) = tc.get("id").and_then(Value::as_str) {
+                    if pending_ids.contains(cid) {
+                        return Err(format!(
+                            "KEEP #{start}..#{orig_end} rejected: message #{cursor} contains pending tool call '{cid}' (handled by bridge)"
+                        ));
+                    }
                     if let Some(res_idxs) = results_of.get(cid) {
                         for &r_idx in res_idxs {
                             if r_idx < from || r_idx >= keep_from || (r_idx as usize) >= history.len() {
@@ -453,7 +477,40 @@ fn close_keep_range(
 }
 
 fn msg_tokens(msg: &Value) -> u64 {
-    (serde_json::to_string(msg).map(|s| s.len()).unwrap_or(0) as u64 / 4).max(1)
+    crate::window::weigh(msg).max(1)
+}
+
+fn unique_slug(used: &mut HashSet<String>, base: &str) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut k = 2usize;
+    loop {
+        let cand = format!("{base}-{k}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        k += 1;
+    }
+}
+
+/// Strip directive lines (outside fenced code blocks) so callers can measure pure notes length.
+pub fn strip_directive_lines(summary: &str) -> String {
+    let mut in_fence = false;
+    let mut out = Vec::new();
+    for line in summary.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push(line);
+            continue;
+        }
+        if !in_fence && parse_directive(line).is_some() {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n")
 }
 
 fn coalesce_spans(indices: &BTreeSet<u64>) -> Vec<(u64, u64)> {
@@ -489,46 +546,56 @@ pub fn process_refocus_plan(
     history: &[Value],
     summary: &str,
     now_ms: u64,
-    keep_tokens_override: u64,
+    keep_tokens_override: Option<u64>,
+    pending_call_ids: &[String],
 ) -> PlanResult {
     let mut directives: Vec<PlanDirective> = Vec::new();
     let mut note_lines: Vec<String> = Vec::new();
     let mut plan_notes: Vec<String> = Vec::new();
     let max_dir = cfg.compact_max_directives;
+    let mut in_fence = false;
 
     for line in summary.lines() {
-        if let Some(d) = parse_directive(line) {
-            if directives.len() >= max_dir {
-                plan_notes.push(format!("directive skipped (limit {} per refocus): {}", max_dir, line.trim()));
-            } else {
-                directives.push(d);
-            }
-        } else {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
             note_lines.push(line.to_string());
+            continue;
         }
+        if !in_fence {
+            if let Some(d) = parse_directive(line) {
+                if directives.len() >= max_dir {
+                    plan_notes.push(format!("directive skipped (limit {} per refocus): {}", max_dir, line.trim()));
+                } else {
+                    directives.push(d);
+                }
+                continue;
+            }
+        }
+        note_lines.push(line.to_string());
     }
 
     if directives.is_empty() && plan_notes.is_empty() {
-        return PlanResult { summary: summary.to_string(), kept: Vec::new() };
+        return PlanResult { summary: summary.to_string(), kept: Vec::new(), kept_tokens: 0, artifacts_saved: 0, rejected_count: 0 };
     }
 
     let notes_text = note_lines.join("\n").trim().to_string();
     let notes_est = (notes_text.len() as u64) / 4;
-    let mut keep_budget = if keep_tokens_override > 0 {
-        keep_tokens_override
-    } else if cfg.compact_keep_tokens > 0 {
-        cfg.compact_keep_tokens
-    } else if cfg.compact_at_tokens > 0 {
-        cfg.compact_at_tokens / 4
-    } else {
-        8192
+    let mut keep_budget = match keep_tokens_override {
+        Some(v) => v,
+        None if cfg.compact_keep_tokens > 0 => cfg.compact_keep_tokens,
+        None if cfg.compact_at_tokens > 0 => cfg.compact_at_tokens / 4,
+        None => 8192,
     };
     if cfg.compact_at_tokens > 0 {
-        let net_cap = (cfg.compact_at_tokens / 2).saturating_sub(notes_est);
+        let tail_start = (keep_from as usize).min(history.len());
+        let tail_est: u64 = history[tail_start..].iter().map(msg_tokens).sum();
+        let net_cap = (cfg.compact_at_tokens / 2).saturating_sub(notes_est).saturating_sub(tail_est);
         keep_budget = keep_budget.min(net_cap);
     }
 
     let (call_at, results_of) = tool_call_index(history);
+    let pending_set: HashSet<&str> = pending_call_ids.iter().map(String::as_str).collect();
     let mut kept_set: BTreeSet<u64> = BTreeSet::new();
     let mut kept_tokens: u64 = 0;
 
@@ -555,7 +622,7 @@ pub fn process_refocus_plan(
                     ));
                     continue;
                 }
-                let (closed_end, extended) = match close_keep_range(start, end, from, keep_from, history, &call_at, &results_of) {
+                let (closed_end, extended) = match close_keep_range(start, end, from, keep_from, history, &call_at, &results_of, &pending_set) {
                     Ok(v) => v,
                     Err(e) => {
                         plan_notes.push(e);
@@ -639,11 +706,7 @@ pub fn process_refocus_plan(
                         plan_notes.push(format!("artifact '{slug}' skipped: msgs #{start}..#{end} already kept verbatim"));
                         continue;
                     }
-                    let uniq_slug = if used_slugs.insert(slug.clone()) {
-                        slug.clone()
-                    } else {
-                        format!("{slug}-{}", created_this_cut + 1)
-                    };
+                    let uniq_slug = unique_slug(&mut used_slugs, &slug);
                     let id = format!("g{compaction_gen}-{uniq_slug}");
                     let md_rel = format!("my/{DIR_NAME}/{id}.md");
                     let md_path = dir.join(format!("{id}.md"));
@@ -750,11 +813,7 @@ pub fn process_refocus_plan(
                     if valid_items.is_empty() {
                         continue;
                     }
-                    let uniq_slug = if used_slugs.insert(slug.clone()) {
-                        slug.clone()
-                    } else {
-                        format!("{slug}-{}", created_this_cut + 1)
-                    };
+                    let uniq_slug = unique_slug(&mut used_slugs, &slug);
                     let id = format!("g{compaction_gen}-{uniq_slug}");
                     let md_rel = format!("my/{DIR_NAME}/{id}.md");
                     let md_path = dir.join(format!("{id}.md"));
@@ -821,6 +880,8 @@ pub fn process_refocus_plan(
         save_index(&dir, &idx);
     }
 
+    let artifacts_saved = table_rows.len();
+    let rejected_count = plan_notes.len();
     let mut out = notes_text;
     if !table_rows.is_empty() {
         if !out.is_empty() {
@@ -844,7 +905,7 @@ pub fn process_refocus_plan(
         out = out.trim_end().to_string();
     }
 
-    PlanResult { summary: out, kept: coalesce_spans(&kept_set) }
+    PlanResult { summary: out, kept: coalesce_spans(&kept_set), kept_tokens, artifacts_saved, rejected_count }
 }
 
 /// Backwards-compatible wrapper returning only the rewritten summary text.
@@ -858,7 +919,7 @@ pub fn process_compaction_artifacts(
     summary: &str,
     now_ms: u64,
 ) -> String {
-    process_refocus_plan(cfg, agent, compaction_gen, from, keep_from, history, summary, now_ms, 0).summary
+    process_refocus_plan(cfg, agent, compaction_gen, from, keep_from, history, summary, now_ms, None, &[]).summary
 }
 
 #[cfg(test)]
@@ -934,7 +995,7 @@ mod tests {
         ];
         // KEEP 1..1 should extend to 1..2 (tool pair closure); KEEP 2..2 alone should be rejected
         let summary = "KEEP 1..1 | need call\nKEEP 2..2 | lone result\nSLICE snip 0:L2-3,0:C0-5 | review: check lines\nDROP 3..3 | done\nNotes.";
-        let res = process_refocus_plan(&cfg, "agent-s", 1, 0, 4, &history, summary, 1000, 0);
+        let res = process_refocus_plan(&cfg, "agent-s", 1, 0, 4, &history, summary, 1000, None, &[]);
         assert_eq!(res.kept, vec![(1, 2)], "KEEP 1..1 extended to include tool result 2");
         assert!(res.summary.contains("extended to #1..#2"), "{}", res.summary);
         assert!(res.summary.contains("tool result #2 without its assistant call"), "{}", res.summary);
@@ -942,5 +1003,16 @@ mod tests {
         assert!(md.contains("line2\nline3"), "{md}");
         assert!(md.contains("line1"), "{md}");
         assert!(!md.contains("line4"), "{md}");
+
+        // Pending call in KEEP must be rejected; DROP TABLE prose and fenced code blocks must stay in notes; Some(0) disables KEEP
+        let prose = "KEEP 1..1 | pending call\nDROP TABLE users;\n```sql\nKEEP 0..0 | inside fence\n```\nFinal note.";
+        let res2 = process_refocus_plan(&cfg, "agent-s", 2, 0, 4, &history, prose, 2000, None, &["c1".to_string()]);
+        assert!(res2.kept.is_empty(), "pending call KEEP rejected: {:?}", res2.kept);
+        assert!(res2.summary.contains("pending tool call 'c1'"), "{}", res2.summary);
+        assert!(res2.summary.contains("DROP TABLE users;"), "prose preserved: {}", res2.summary);
+        assert!(res2.summary.contains("KEEP 0..0 | inside fence"), "fenced block preserved: {}", res2.summary);
+
+        let res3 = process_refocus_plan(&cfg, "agent-s", 3, 0, 4, &history, "KEEP 0..0 | disabled\nNotes.", 3000, Some(0), &[]);
+        assert!(res3.kept.is_empty(), "Some(0) disables KEEP");
     }
 }

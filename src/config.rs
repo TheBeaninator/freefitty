@@ -673,36 +673,66 @@ impl Config {
     }
 
     /// Effective `compact_reasoning_tokens` for a thread on `node` / `model`:
-    /// checks `node_meta[node]`, then any `node_meta` serving `model`, then global `compact_reasoning_tokens`.
+    /// checks `node_meta[node]`, then `self.nodes` in order for a node serving `model`, then global `compact_reasoning_tokens`.
     pub fn compact_reasoning_tokens_for(&self, node: Option<&str>, model: &str) -> u64 {
         if let Some(u) = node {
             if let Some(v) = self.node_meta.get(u).and_then(|m| m.compact_reasoning_tokens) {
                 return v;
             }
         }
-        if let Some(v) = self.node_meta.values()
-            .filter(|m| m.model.as_deref().unwrap_or(&self.model) == model)
-            .find_map(|m| m.compact_reasoning_tokens)
-        {
-            return v;
+        for u in &self.nodes {
+            if let Some(m) = self.node_meta.get(u) {
+                if m.model.as_deref().unwrap_or(&self.model) == model {
+                    if let Some(v) = m.compact_reasoning_tokens {
+                        return v;
+                    }
+                }
+            }
+        }
+        // fallback if node_meta has a model entry not listed in self.nodes (deterministic by URL)
+        let mut keys: Vec<&String> = self.node_meta.keys().collect();
+        keys.sort();
+        for u in keys {
+            if let Some(m) = self.node_meta.get(u) {
+                if m.model.as_deref().unwrap_or(&self.model) == model {
+                    if let Some(v) = m.compact_reasoning_tokens {
+                        return v;
+                    }
+                }
+            }
         }
         self.compact_reasoning_tokens
     }
 
-    /// Effective `compact_keep_tokens` override for a thread on `node` / `model` (0 = use default fallback).
-    pub fn compact_keep_tokens_for(&self, node: Option<&str>, model: &str) -> u64 {
+    /// Effective `compact_keep_tokens` override for a thread on `node` / `model`.
+    /// `Some(0)` explicitly disables `KEEP`; `None` uses the default fallback (`compact_at_tokens / 4` or 8192).
+    pub fn compact_keep_tokens_for(&self, node: Option<&str>, model: &str) -> Option<u64> {
         if let Some(u) = node {
             if let Some(v) = self.node_meta.get(u).and_then(|m| m.compact_keep_tokens) {
-                return v;
+                return Some(v);
             }
         }
-        if let Some(v) = self.node_meta.values()
-            .filter(|m| m.model.as_deref().unwrap_or(&self.model) == model)
-            .find_map(|m| m.compact_keep_tokens)
-        {
-            return v;
+        for u in &self.nodes {
+            if let Some(m) = self.node_meta.get(u) {
+                if m.model.as_deref().unwrap_or(&self.model) == model {
+                    if let Some(v) = m.compact_keep_tokens {
+                        return Some(v);
+                    }
+                }
+            }
         }
-        self.compact_keep_tokens
+        let mut keys: Vec<&String> = self.node_meta.keys().collect();
+        keys.sort();
+        for u in keys {
+            if let Some(m) = self.node_meta.get(u) {
+                if m.model.as_deref().unwrap_or(&self.model) == model {
+                    if let Some(v) = m.compact_keep_tokens {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        (self.compact_keep_tokens > 0).then_some(self.compact_keep_tokens)
     }
 
     pub fn compact_prompt(&self) -> Result<String> {
@@ -938,12 +968,15 @@ mod tests {
         cfg.node_meta.insert("http://192.0.2.51:18080".into(), qm);
         // exact node URL match
         assert_eq!(cfg.compact_reasoning_tokens_for(Some("http://192.0.2.51:18080"), "qwen4-35b-a3b"), 2048);
-        assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.51:18080"), "qwen4-35b-a3b"), 1500);
+        assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.51:18080"), "qwen4-35b-a3b"), Some(1500));
         // model match without node URL
         assert_eq!(cfg.compact_reasoning_tokens_for(None, "qwen4-35b-a3b"), 2048);
-        assert_eq!(cfg.compact_keep_tokens_for(None, "qwen4-35b-a3b"), 1500);
+        assert_eq!(cfg.compact_keep_tokens_for(None, "qwen4-35b-a3b"), Some(1500));
         // other model falls back to global
         assert_eq!(cfg.compact_reasoning_tokens_for(Some("http://192.0.2.50:18080"), "dsv41"), 8192);
-        assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.50:18080"), "dsv41"), 4000);
+        assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.50:18080"), "dsv41"), Some(4000));
+        // explicit Some(0) disables KEEP on that node
+        cfg.node_meta.get_mut("http://192.0.2.51:18080").unwrap().compact_keep_tokens = Some(0);
+        assert_eq!(cfg.compact_keep_tokens_for(Some("http://192.0.2.51:18080"), "qwen4-35b-a3b"), Some(0));
     }
 }
