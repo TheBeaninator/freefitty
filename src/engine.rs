@@ -81,6 +81,8 @@ const NOTE: &str = "[FreeFitty]";
 const CUT_OFF_ROUNDS: usize = 2;
 /// Empty replies (no text, no tool call) that a slice answers with a note and goes on.
 const SILENT_ROUNDS: usize = 2;
+/// Malformed raw DSML replies with no recoverable tool call that a slice answers with a note and retries.
+const MALFORMED_DSML_ROUNDS: usize = 2;
 
 pub fn tokens(v: &[Value]) -> u64 {
     v.iter().map(window::weigh).sum()
@@ -528,6 +530,7 @@ impl Engine {
         let mut recut = false;
         let mut cut_off = 0;
         let mut silent = 0;
+        let mut malformed_dsml = 0;
         let mut waits_for_event = false;
         // set when the repeat guard ends the thread: what its reader is told
         let mut ended: Option<String> = None;
@@ -603,10 +606,14 @@ impl Engine {
             }
             let (assistant, calls) = normalize(&turn.message);
             new_messages.push(assistant.clone());
-            if let Some(t) = assistant.get("content").and_then(|c| c.as_str()) {
-                if !t.trim().is_empty() {
-                    if !reply_text.is_empty() { reply_text.push('\n'); }
-                    reply_text.push_str(t.trim());
+            let leaked_dsml = calls.is_empty()
+                && assistant.get("content").and_then(|c| c.as_str()).is_some_and(contains_leaked_dsml);
+            if !(leaked_dsml && malformed_dsml < MALFORMED_DSML_ROUNDS) {
+                if let Some(t) = assistant.get("content").and_then(|c| c.as_str()) {
+                    if !t.trim().is_empty() {
+                        if !reply_text.is_empty() { reply_text.push('\n'); }
+                        reply_text.push_str(t.trim());
+                    }
                 }
             }
             // cut off at the output limit with no whole tool call: the model was acting (a file too long for one
@@ -630,6 +637,20 @@ impl Engine {
                 silent += 1;
                 tracing::warn!("{thread}: the model answered with an empty reply (no text, no tool call); asking it to go on");
                 let note = json!({"role": "user", "content": format!("{NOTE} Your reply was empty: no text and no tool call. Go on with the work: call a tool, or answer in text.")});
+                new_messages.push(note.clone());
+                let mut msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                msgs.push(assistant);
+                msgs.push(note);
+                body["messages"] = Value::Array(msgs);
+                continue;
+            }
+            // leaked raw DSML with empty tool_calls: recover_dsml_calls() in normalize() already rescued any
+            // parseable invokes; if we are still here, the markup was genuinely corrupted or repetition-collapsed.
+            // Ask the model to re-issue cleanly in the same slice instead of committing raw XML and stalling 10m.
+            if leaked_dsml && malformed_dsml < MALFORMED_DSML_ROUNDS {
+                malformed_dsml += 1;
+                tracing::warn!("{thread}: the model leaked unrecoverable raw DSML markup; asking it to retry cleanly");
+                let note = json!({"role": "user", "content": format!("{NOTE} Your reply contained malformed tool-call markup that could not be parsed. Re-issue your tool call cleanly, or answer in plain text without raw DSML tags.")});
                 new_messages.push(note.clone());
                 let mut msgs = body["messages"].as_array().cloned().unwrap_or_default();
                 msgs.push(assistant);
@@ -1493,9 +1514,157 @@ fn normalize(m: &Value) -> (Value, Vec<Call>) {
             "function": {"name": name, "arguments": args.to_string()}}));
         calls.push(Call { id, provider_call_id, name, args });
     }
+    let mut content = content;
+    if calls.is_empty() {
+        if let Some(ref text) = content {
+            if contains_leaked_dsml(text) {
+                if let Some((clean_content, recovered)) = recover_dsml_calls(text) {
+                    for (i, (name, args)) in recovered.into_iter().enumerate() {
+                        let id = format!("{}-{}", crate::config::id(), i);
+                        tool_calls.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args.to_string()}
+                        }));
+                        calls.push(Call { id, provider_call_id: None, name, args });
+                    }
+                    content = clean_content;
+                }
+            }
+        }
+    }
     let mut out = json!({"role": "assistant", "content": content});
     if !tool_calls.is_empty() { out["tool_calls"] = Value::Array(tool_calls); }
     (out, calls)
+}
+
+fn contains_leaked_dsml(text: &str) -> bool {
+    text.contains("<｜DSML｜ calls>")
+        || text.contains("<｜DSML｜ invoke")
+        || text.contains("<｜DSML｜tool_calls>")
+        || text.contains("<｜DSML｜invoke")
+}
+
+fn dsml_attr(tag: &str, name: &str) -> Option<String> {
+    let pat = format!("{name}=\"");
+    let start = tag.find(&pat)? + pat.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn dsml_unescape(val: &str, param_end: &str) -> String {
+    let escaped = format!("&lt;{}", &param_end[1..]);
+    let double_escaped = format!("&amp;lt;{}", &param_end[1..]);
+    val.replace(&escaped, param_end).replace(&double_escaped, &escaped)
+}
+
+fn recover_dsml_calls(text: &str) -> Option<(Option<String>, Vec<(String, Value)>)> {
+    const STYLES: &[(&str, &str, &str, &str, &str)] = &[
+        ("<｜DSML｜ calls>", "<｜DSML｜ invoke", "</｜DSML｜ invoke>", "<｜DSML｜ parameter", "</｜DSML｜ parameter>"),
+        ("<｜DSML｜tool_calls>", "<｜DSML｜invoke", "</｜DSML｜invoke>", "<｜DSML｜parameter", "</｜DSML｜parameter>"),
+    ];
+
+    let (style_idx, block_start) = STYLES
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (calls_s, inv_s, _, _, _))| {
+            let pos = match (text.find(calls_s), text.find(inv_s)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }?;
+            Some((idx, pos))
+        })
+        .min_by_key(|&(_, pos)| pos)?;
+
+    let (_, invoke_start, invoke_end, param_start, param_end) = STYLES[style_idx];
+    let prefix = text[..block_start].trim();
+    let clean_content = if prefix.is_empty() { None } else { Some(prefix.to_owned()) };
+
+    let mut recovered: Vec<(String, Value)> = Vec::new();
+    let mut cursor = &text[block_start..];
+
+    while let Some(inv_pos) = cursor.find(invoke_start) {
+        let after_inv = &cursor[inv_pos + invoke_start.len()..];
+        let Some(tag_gt) = after_inv.find('>') else { break };
+        let open_tag = &after_inv[..tag_gt];
+        let Some(tool_name) = dsml_attr(open_tag, "name") else {
+            cursor = &after_inv[tag_gt + 1..];
+            continue;
+        };
+        if tool_name.is_empty() || tool_name.contains('<') || tool_name.contains('>') {
+            cursor = &after_inv[tag_gt + 1..];
+            continue;
+        }
+        let body_start = &after_inv[tag_gt + 1..];
+        let (body, next_cursor) = if let Some(end_pos) = body_start.find(invoke_end) {
+            (&body_start[..end_pos], &body_start[end_pos + invoke_end.len()..])
+        } else {
+            // Allow recovery if the final invoke was truncated mid-closing-tag (e.g. "</｜DSML｜")
+            // after all parameters closed.
+            let trimmed = body_start.trim_end();
+            let mut partial_len = 0;
+            for k in (2..invoke_end.len()).rev() {
+                if invoke_end.is_char_boundary(k) && trimmed.ends_with(&invoke_end[..k]) {
+                    partial_len = k;
+                    break;
+                }
+            }
+            if partial_len > 0 {
+                (&trimmed[..trimmed.len() - partial_len], "")
+            } else {
+                break;
+            }
+        };
+
+        let mut args = serde_json::Map::new();
+        let mut saw_param = false;
+        let mut parsed_param = false;
+        let mut p = body.trim_start();
+        while !p.is_empty() {
+            if !p.starts_with(param_start) {
+                break;
+            }
+            saw_param = true;
+            let after_ps = &p[param_start.len()..];
+            let Some(close_pos) = after_ps.find(param_end) else {
+                saw_param = true;
+                parsed_param = false;
+                break;
+            };
+            let gt_pos = after_ps.find('>');
+            // Malformed opening parameter tag (e.g. missing '>' before </｜DSML｜ parameter>): skip it
+            if gt_pos.is_none_or(|g| g >= close_pos) {
+                p = after_ps[close_pos + param_end.len()..].trim_start();
+                continue;
+            }
+            let g = gt_pos.unwrap();
+            let p_tag = &after_ps[..g];
+            let Some(pname) = dsml_attr(p_tag, "name") else {
+                p = after_ps[close_pos + param_end.len()..].trim_start();
+                continue;
+            };
+            let is_str = dsml_attr(p_tag, "string").as_deref() != Some("false");
+            let raw_val = &after_ps[g + 1..close_pos];
+            let val = if is_str {
+                Value::String(dsml_unescape(raw_val, param_end))
+            } else {
+                serde_json::from_str::<Value>(raw_val.trim()).unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+            };
+            args.insert(pname, val);
+            parsed_param = true;
+            p = after_ps[close_pos + param_end.len()..].trim_start();
+        }
+
+        if !saw_param || parsed_param {
+            recovered.push((tool_name, Value::Object(args)));
+        }
+        cursor = next_cursor;
+    }
+
+    if recovered.is_empty() { None } else { Some((clean_content, recovered)) }
 }
 
 fn repair_args(a: &Value) -> Value {
@@ -1788,5 +1957,46 @@ mod tests {
         // a long call is cut in the line
         let long = calls_line(&lib_turn(1, &"x".repeat(900), "y"));
         assert!(long.chars().count() < 350 && long.ends_with("... (and 1 more in the same turn)"), "{long}");
+    }
+}
+
+#[cfg(test)]
+mod dsml_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn dsml_fallback_recovers_malformed_param_and_truncated_trailer_and_rejects_collapsed() {
+        // 1. Live sample (card-647f348fdb): malformed optional param missing '>'
+        let msg1 = json!({
+            "role": "assistant",
+            "content": "Checking repo.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">cargo test</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout_s=1800</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/a.rs</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        });
+        let (out1, calls1) = normalize(&msg1);
+        assert_eq!(calls1.len(), 2);
+        assert_eq!(calls1[0].name, "run");
+        assert_eq!(calls1[0].args["command"], "cargo test");
+        assert_eq!(calls1[1].name, "read_file");
+        assert_eq!(calls1[1].args["path"], "/tmp/a.rs");
+        assert_eq!(out1["content"].as_str(), Some("Checking repo."));
+
+        // 2. Live sample (card-58883a2c62): truncated closing tag "</｜DSML｜"
+        let msg2 = json!({
+            "role": "assistant",
+            "content": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">git status</｜DSML｜ parameter>\n</｜DSML｜"
+        });
+        let (out2, calls2) = normalize(&msg2);
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "run");
+        assert_eq!(calls2[0].args["command"], "git status");
+        assert!(out2["content"].is_null());
+
+        // 3. Repetition-collapsed DSML: unrecoverable -> calls empty, detected as leaked DSML
+        let msg3 = json!({
+            "role": "assistant",
+            "content": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"akb\">\n<｜DSML｜ parameter name=\"card\"card\"card\" should I should I"
+        });
+        let (out3, calls3) = normalize(&msg3);
+        assert!(calls3.is_empty());
+        assert!(contains_leaked_dsml(out3["content"].as_str().unwrap()));
     }
 }
