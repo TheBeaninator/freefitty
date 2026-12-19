@@ -55,6 +55,9 @@ struct NodeState {
     model: Option<String>,
     /// The model this node serves for placement (`node_meta` model, else the config's `model`).
     serves: String,
+    /// Brief cooldown after a live PeerLost/PeerDown/503 failure so /health polling cannot flip `up`
+    /// back on before a dying engine exits.
+    down_until: Option<Instant>,
 }
 
 impl NodeState {
@@ -242,7 +245,7 @@ impl Router {
             .map(|u| {
                 let m = cfg.node_meta.get(u);
                 NodeState { url: u.clone(), up: false, slots: m.and_then(|m| m.slots).unwrap_or(cfg.node_slots), reserve: cfg.node_reserve_slots(u), busy: None, mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held: false, xfer: None,
-                            context_length: m.and_then(|m| m.context_length).unwrap_or(0), model: None, serves: cfg.node_model(u).to_owned() }
+                            context_length: m.and_then(|m| m.context_length).unwrap_or(0), model: None, serves: cfg.node_model(u).to_owned(), down_until: None }
             })
             .collect();
         let r = Arc::new(Router {
@@ -452,6 +455,13 @@ impl Router {
                 let n = &mut nodes[i];
                 was_up = n.up;
                 read_health(n, up, &parsed);
+                if let Some(until) = n.down_until {
+                    if Instant::now() < until {
+                        n.up = false;
+                    } else {
+                        n.down_until = None;
+                    }
+                }
                 if n.up && n.xfer.is_none() { xfer_unknown = true; }
                 if !n.up { n.xfer = None; }
                 self.tend_live(&nodes);
@@ -644,12 +654,18 @@ impl Router {
         self.stopping.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    async fn down(&self, i: usize) {
+    async fn mark_down_for_restart(&self, i: usize, reason: &str, cooldown: Duration) {
         let mut nodes = self.lock_nodes().await;
-        if nodes[i].up {
-            nodes[i].up = false;
-            tracing::warn!("node {}: connection failed, down until its /health answers", nodes[i].url);
+        let was_up = nodes[i].up;
+        nodes[i].up = false;
+        if !cooldown.is_zero() {
+            nodes[i].down_until = Some(Instant::now() + cooldown);
         }
+        if was_up {
+            tracing::warn!("node {}: {reason}; down until its /health recovers", nodes[i].url);
+        }
+        drop(nodes);
+        self.notify.notify_waiters();
     }
 
     /// Stream a thread's cached state from one node to another; Ok(false) when nothing was cached.
@@ -845,6 +861,7 @@ impl Router {
         let model = body.get("model").and_then(|m| m.as_str()).unwrap_or(&self.cfg.model).to_owned();
         let mut avoid = Vec::new();
         let total = self.cfg.nodes.len();
+        let mut restart_waits: u32 = 0;
         let placed_at = Instant::now();
         loop {
             let (slot, from) = self.place(&model, thread, home, tokens, &avoid).await
@@ -894,9 +911,16 @@ impl Router {
                 Ok(r) => r,
                 Err(e) if e.is_connect() => {
                     drop(slot);
-                    self.down(i).await;
-                    avoid.push(i);
-                    if avoid.len() > total { return Err(ChatError::Transient(format!("every node refused: {e}"))); }
+                    let has_other_up = self.lock_nodes().await.iter().enumerate().any(|(j, n)| j != i && n.up && !n.held && n.serves == model && !avoid.contains(&j));
+                    self.mark_down_for_restart(i, &format!("connection failed: {e}"), Duration::from_secs(0)).await;
+                    if has_other_up {
+                        avoid.push(i);
+                        if avoid.len() > total { return Err(ChatError::Transient(format!("every node refused: {e}"))); }
+                    } else {
+                        if restart_waits >= 2 { return Err(ChatError::Transient(format!("{url}: connection failed after restart: {e}"))); }
+                        restart_waits += 1;
+                        avoid.clear();
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -916,7 +940,21 @@ impl Router {
             };
             drop(slot);
             if !status.is_success() {
-                let msg = format!("{url} answered {}: {}", status, String::from_utf8_lossy(&text).chars().take(300).collect::<String>());
+                let snippet: String = String::from_utf8_lossy(&text).chars().take(300).collect();
+                let msg = format!("{url} answered {status}: {snippet}");
+                if is_engine_restart_error(status.as_u16(), &text) {
+                    let has_other_up = self.lock_nodes().await.iter().enumerate().any(|(j, n)| j != i && n.up && !n.held && n.serves == model && !avoid.contains(&j));
+                    self.mark_down_for_restart(i, &format!("engine restarting ({status}: {snippet})"), Duration::from_secs(3)).await;
+                    if has_other_up {
+                        avoid.push(i);
+                        if avoid.len() > total { return Err(ChatError::Transient(msg)); }
+                    } else {
+                        if restart_waits >= 2 { return Err(ChatError::Transient(msg)); }
+                        restart_waits += 1;
+                        avoid.clear();
+                    }
+                    continue;
+                }
                 return Err(if status.as_u16() == 400 { ChatError::Rejected(msg) } else { ChatError::Transient(msg) });
             }
             let v: Value = serde_json::from_slice(&text).map_err(|e| ChatError::Transient(format!("{url}: not JSON: {e}")))?;
@@ -973,6 +1011,32 @@ impl Router {
 
 /// Apply one /health answer (`up`: it answered) to a node: strixite's `slots`/`busy_slots`/`queued`, or
 /// StrixFold's `max_batch_size` and `live` {connections, waiting}. A field the answer lacks keeps its value.
+/// True when a node's HTTP error indicates the engine or its TP4 collective peer is down/restarting
+/// (e.g. strixflerp PeerLost/PeerDown/exiting or 502/503/504), so the router should pause via `down_wait_s`
+/// rather than burning slice attempts into DLQ. Generic 500s stay normal transient errors.
+fn is_engine_restart_error(status: u16, body: &[u8]) -> bool {
+    if matches!(status, 502 | 503 | 504) {
+        return true;
+    }
+    if status != 500 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body);
+    [
+        "PeerLost",
+        "PeerDown",
+        "CollectiveFailed",
+        "the TP pair failed",
+        "OutOfStep",
+        "DeviceFault",
+        "a device wait gave up",
+        "\"status\":\"exiting\"",
+        "\"status\": \"exiting\"",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 fn read_health(n: &mut NodeState, up: bool, h: &Value) {
     n.up = up && h.get("status").and_then(|s| s.as_str()).is_none_or(|s| s == "ok");
     if let Some(s) = h.get("slots").or_else(|| h.get("max_batch_size")).and_then(|v| v.as_u64()) { n.slots = s.max(1) as u32; }
@@ -1097,7 +1161,7 @@ mod tests {
     }
 
     fn node(url: &str, held: bool, xfer: bool) -> NodeState {
-        NodeState { url: url.into(), up: true, slots: 2, reserve: 0, busy: Some(0), mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held, xfer: Some(xfer), context_length: 0, model: None, serves: M.into() }
+        NodeState { url: url.into(), up: true, slots: 2, reserve: 0, busy: Some(0), mine: 0, mine_at_poll: 0, wanted: 0, queue: Default::default(), held, xfer: Some(xfer), context_length: 0, model: None, serves: M.into(), down_until: None }
     }
 
     #[tokio::test]
@@ -1480,6 +1544,84 @@ mod tests {
         assert!(r.extend_live_if_active("agent-cubey"), "active live thread extends cleanly");
         r.end_live("agent-cubey");
         assert!(!r.extend_live_if_active("agent-cubey"), "ended thread must not re-activate");
+        for t in tasks { t.abort(); }
+    }
+
+    #[test]
+    fn engine_restart_errors_are_classified_precisely() {
+        assert!(is_engine_restart_error(503, br#"{"status":"exiting"}"#));
+        assert!(is_engine_restart_error(502, b"bad gateway"));
+        assert!(is_engine_restart_error(504, b"timeout"));
+        assert!(is_engine_restart_error(500, br#"{"error": {"message": "PeerLost"}}"#));
+        assert!(is_engine_restart_error(500, br#"{"error": {"message": "PeerDown"}}"#));
+        assert!(is_engine_restart_error(500, br#"{"error": {"message": "CollectiveFailed"}}"#));
+        assert!(!is_engine_restart_error(500, br#"{"error": {"message": "internal error"}}"#));
+        assert!(!is_engine_restart_error(400, b"PeerLost"));
+        assert!(!is_engine_restart_error(200, b"PeerLost"));
+    }
+
+    #[tokio::test]
+    async fn sole_model_node_waits_and_recovers_on_peer_down_without_failing_slice() {
+        use axum::{routing::{get, post}, Json, Router as AxumRouter};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let health_ok = Arc::new(AtomicBool::new(true));
+        let c1 = calls.clone();
+        let h1 = health_ok.clone();
+        let h2 = health_ok.clone();
+        let app = AxumRouter::new()
+            .route("/health", get(move || {
+                let ok = h1.load(Ordering::Relaxed);
+                async move {
+                    if ok {
+                        (axum::http::StatusCode::OK, Json(serde_json::json!({"status": "ok", "max_batch_size": 4, "live": {"connections": 0, "waiting": 0}})))
+                    } else {
+                        (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status": "exiting"})))
+                    }
+                }
+            }))
+            .route("/v1/chat/completions", post(move || {
+                let n = c1.fetch_add(1, Ordering::Relaxed);
+                let h = h2.clone();
+                async move {
+                    if n == 0 {
+                        h.store(false, Ordering::Relaxed);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            h.store(true, Ordering::Relaxed);
+                        });
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": {"message": "PeerDown"}})))
+                    } else {
+                        (axum::http::StatusCode::OK, Json(serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "content": "recovered"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 2}
+                        })))
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let mut cfg = Config::default();
+        cfg.model = "dsv41".into();
+        cfg.nodes = vec![format!("http://{addr}"), "http://127.0.0.1:1".into()];
+        cfg.node_down_wait_s = 10;
+        cfg.node_meta.insert("http://127.0.0.1:1".into(), crate::config::NodeMeta { model: Some("qwen4".into()), ..Default::default() });
+        let mut tasks = Vec::new();
+        let r = Router::new(&cfg, &mut tasks);
+        for _ in 0..30 {
+            if !r.up_nodes_for("dsv41").await.is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!r.up_nodes_for("dsv41").await.is_empty());
+
+        let body = serde_json::json!({"model": "dsv41", "messages": [{"role": "user", "content": "hi"}]});
+        let turn = r.chat(Some("t1"), None, &body).await.expect("should wait through PeerDown and succeed after recovery");
+        assert_eq!(turn.message["content"], "recovered");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        r.stop();
         for t in tasks { t.abort(); }
     }
 }
