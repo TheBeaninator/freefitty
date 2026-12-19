@@ -2531,3 +2531,86 @@ async fn refocus_plan_keep_slice_table_budgets_and_pending_calls() {
 
     r.shutdown().await;
 }
+
+#[tokio::test]
+async fn inline_sync_rap_runs_fast_tools_in_same_slice_and_falls_back_on_202() {
+    struct SyncServer {
+        base: String,
+        invocations: AtomicUsize,
+        callbacks: AtomicUsize,
+    }
+    async fn sync_manifest(State(s): State<Arc<SyncServer>>) -> Json<Value> {
+        Json(json!({
+            "name": "sync-fake",
+            "endpoint": format!("{}/invoke", s.base),
+            "tools": [{"name": "echo", "description": "echoes", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]
+        }))
+    }
+    async fn sync_invoke(State(s): State<Arc<SyncServer>>, Json(inv): Json<Value>) -> (axum::http::StatusCode, Json<Value>) {
+        s.invocations.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(inv["sync"], true, "inline RAP must send sync=true");
+        let text = inv["arguments"]["text"].as_str().unwrap_or("");
+        if text == "fast-ok" {
+            return (axum::http::StatusCode::OK, Json(json!({
+                "status": "completed",
+                "id": inv["id"],
+                "call_id": inv["call_id"],
+                "result": "echo: fast-ok",
+                "is_error": false,
+            })));
+        }
+        // Slow path: 202 Accepted + async callback (must NOT be double-dispatched by FreeFitty)
+        let cb = inv["callback_url"].as_str().unwrap().to_owned();
+        let body = json!({
+            "type": "tool_result",
+            "group_id": inv["group_id"],
+            "id": inv["id"],
+            "call_id": inv["call_id"],
+            "text": format!("echo: {text}"),
+        });
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            s2.callbacks.fetch_add(1, Ordering::Relaxed);
+            let r = reqwest::Client::new().post(&cb).json(&body).send().await.unwrap();
+            assert!(r.status().is_success());
+        });
+        (axum::http::StatusCode::ACCEPTED, Json(json!({"status": "accepted"})))
+    }
+
+    let mut h = harness().await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sync_url = format!("http://{}", l.local_addr().unwrap());
+    let srv = Arc::new(SyncServer {
+        base: sync_url.clone(),
+        invocations: AtomicUsize::new(0),
+        callbacks: AtomicUsize::new(0),
+    });
+    let router = Router::new()
+        .route("/.well-known/rap-toolset", get(sync_manifest))
+        .route("/invoke", post(sync_invoke))
+        .with_state(srv.clone());
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    h.cfg.tool_servers = vec![sync_url];
+
+    let r = freefitty::start(h.cfg).await.unwrap();
+    let api = Api::new(&r);
+
+    // 1. Fast inline 200 OK tool completes in the same slice with zero callback round-trip
+    api.say("echo fast-ok", Some("sync-t1")).await;
+    let out = api.output("sync-t1", 10).await.unwrap();
+    assert!(out["text"].as_str().unwrap().contains("done: echo: fast-ok"), "{out}");
+    assert_eq!(srv.invocations.load(Ordering::Relaxed), 1, "fast tool invoked once");
+    assert_eq!(srv.callbacks.load(Ordering::Relaxed), 0, "fast inline 200 OK needs zero callbacks");
+
+    // 2. Slow 202 Accepted tool exits slice cleanly, is NOT double-dispatched, and wakes on callback
+    api.say("echo async-slow", Some("sync-t1")).await;
+    let out_call = api.output("sync-t1", 10).await.unwrap();
+    assert!(out_call["text"].as_str().unwrap().contains("[Tool Call: echo"), "{out_call}");
+    let out_done = api.output("sync-t1", 10).await.unwrap();
+    assert!(out_done["text"].as_str().unwrap().contains("done: echo: async-slow"), "{out_done}");
+    assert_eq!(srv.invocations.load(Ordering::Relaxed), 2, "202 Accepted must not be re-posted by Dispatcher");
+    assert_eq!(srv.callbacks.load(Ordering::Relaxed), 1, "async path delivered via callback");
+
+    r.shutdown().await;
+}

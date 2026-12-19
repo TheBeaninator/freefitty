@@ -341,6 +341,12 @@ pub struct Config {
     /// Unset: none.
     #[serde(default)]
     pub transcript_dir: Option<PathBuf>,
+    /// Try fast synchronous 200 OK RAP invocations inline within the same slice before falling back to 202 async.
+    #[serde(default = "d_true")]
+    pub inline_rap: bool,
+    /// Maximum inline synchronous RAP completions per slice (caps single-slice slot hold time).
+    #[serde(default = "d_inline_rap_rounds")]
+    pub inline_rap_rounds: usize,
     /// The file this config was loaded from (`Config::load`), so its directory stays closed to the model.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
@@ -354,6 +360,7 @@ pub const DSV41: &str = "dsv41";
 fn d_slots() -> u32 { 2 }
 fn d_spill() -> u64 { 16_384 }
 fn d_true() -> bool { true }
+fn d_inline_rap_rounds() -> usize { 8 }
 fn d_park_after() -> u64 { 300 }
 fn d_newcomer_wait() -> u64 { 30 }
 fn d_live_idle() -> u64 { 600 }

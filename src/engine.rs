@@ -66,6 +66,7 @@ pub enum Outcome {
 }
 
 const UNKNOWN_TOOL_ROUNDS: usize = 3;
+const MAX_INLINE_ROUNDS: usize = 16;
 /// A model making the same calls (names and arguments) again and again is a harness bug until shown otherwise
 /// (dad 2026-11-11; that day a goldfish ran one `ls | grep` 335 times because it saw every result one turn late).
 /// At REPEAT_WARN in a row the journal says so, loudly. Looking for the bug does not stop the loop, and a loop holds
@@ -527,6 +528,8 @@ impl Engine {
         let mut new_threads: Vec<(String, ThreadMeta)> = Vec::new();
         let mut commissions: Vec<Commissioned> = Vec::new();
         let mut rounds = 0;
+        let mut inline_rap_used = 0usize;
+        let mut accepted_async = 0usize;
         let mut recut = false;
         let mut cut_off = 0;
         let mut silent = 0;
@@ -762,7 +765,7 @@ impl Engine {
                                 if let Value::Object(m) = &mut args { m.insert("_hops".into(), json!(meta.hops + 1)); }
                             }
                             let is_external = !tool.endpoint.starts_with("local:");
-                            invocations.push(Invocation {
+                            let inv = Invocation {
                                 call: call.id.clone(),
                                 thread: thread.to_owned(),
                                 endpoint: tool.endpoint.clone(),
@@ -770,9 +773,29 @@ impl Engine {
                                 attempts: 0,
                                 created_ms: 0,
                                 next_ms: 0,
-                            });
-                            meta.pending.push(call.pending_with_rap(is_external));
-                            reply_text.push_str(&format!("\n[Tool Call: {name} with arguments {}]", call.args));
+                            };
+                            if is_external && self.cfg.inline_rap && inline_rap_used < self.cfg.inline_rap_rounds {
+                                match rap::try_invoke_inline(&self.tools.client, &self.cfg, inv).await {
+                                    rap::InlineOutcome::Completed(text) => {
+                                        inline_rap_used += 1;
+                                        recalled.push((call.clone(), text));
+                                    }
+                                    rap::InlineOutcome::Accepted => {
+                                        accepted_async += 1;
+                                        meta.pending.push(call.pending_with_rap(true));
+                                        reply_text.push_str(&format!("\n[Tool Call: {name} with arguments {}]", call.args));
+                                    }
+                                    rap::InlineOutcome::Retry(inv) => {
+                                        invocations.push(inv);
+                                        meta.pending.push(call.pending_with_rap(true));
+                                        reply_text.push_str(&format!("\n[Tool Call: {name} with arguments {}]", call.args));
+                                    }
+                                }
+                            } else {
+                                invocations.push(inv);
+                                meta.pending.push(call.pending_with_rap(is_external));
+                                reply_text.push_str(&format!("\n[Tool Call: {name} with arguments {}]", call.args));
+                            }
                         }
                         None => match self.experts.tool(name).await.filter(|_| allowed.contains(name)) {
                             // a tool an expert answers: a goldfish of it, briefed with the call's arguments
@@ -803,17 +826,17 @@ impl Engine {
             let answered = unknown.len() + recalled.len();
             for (c, text) in &recalled {
                 new_messages.push(json!({"role": "tool", "tool_call_id": c.shown_id(), "content": text}));
-                reply_text.push_str(&format!("\n[Tool Call: recall with arguments {}]", c.args));
+                reply_text.push_str(&format!("\n[Tool Call: {} with arguments {}]", c.name, c.args));
             }
             for u in &unknown {
                 new_messages.push(json!({"role": "tool", "tool_call_id": u.shown_id(), "content": format!("Error: there is no tool named {:?}. The tools are: {}", u.name, names.join(", "))}));
             }
-            if !unknown.is_empty() && (rounds >= UNKNOWN_TOOL_ROUNDS || !events.is_empty() || !invocations.is_empty() || asked > 0) {
+            if !unknown.is_empty() && (rounds >= UNKNOWN_TOOL_ROUNDS || !events.is_empty() || !invocations.is_empty() || asked > 0 || accepted_async > 0) {
                 reply_text.push_str(&format!("\n[Error: the model called tools that do not exist: {}]", unknown.iter().map(|u| u.name.as_str()).collect::<Vec<_>>().join(", ")));
                 break;
             }
-            // a turn that also slept or called a real tool ends here; the recall's text waits in the history for its next turn
-            if rounds >= UNKNOWN_TOOL_ROUNDS || !events.is_empty() || !invocations.is_empty() || asked > 0 { break; }
+            // a turn that also slept or called an async tool ends here; inline results stay in the same slice up to MAX_INLINE_ROUNDS
+            if (!unknown.is_empty() && rounds >= UNKNOWN_TOOL_ROUNDS) || rounds >= MAX_INLINE_ROUNDS || !events.is_empty() || !invocations.is_empty() || asked > 0 || accepted_async > 0 { break; }
             let mut msgs = body["messages"].as_array().cloned().unwrap_or_default();
             msgs.extend(new_messages[new_messages.len() - 1 - answered..].iter().cloned());
             body["messages"] = Value::Array(msgs);
@@ -833,7 +856,7 @@ impl Engine {
         // (a goldfish asked or an expert commissioned counts as a tool call out; a goldfish's first event is
         // its own thread's, not this one's)
         let after_ms = self.cfg.park_after_s * 1000;
-        let out = !invocations.is_empty() || asked > 0;
+        let out = !invocations.is_empty() || asked > 0 || accepted_async > 0;
         let park_in = match events.iter().filter(|e| e.thread == thread).map(|e| e.due_ms).min() {
             Some(due) if !out && due >= now_ms() + after_ms => Some(0),
             Some(_) => None,

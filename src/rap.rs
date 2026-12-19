@@ -244,13 +244,14 @@ pub async fn load_tools(cfg: &Config, store: &Store, client: &reqwest::Client) -
 /// Keeps `Tools` fresh: reloaded every `toolset_refresh_s`.
 pub struct ToolBox {
     pub tools: RwLock<Arc<Tools>>,
+    pub client: reqwest::Client,
 }
 
 impl ToolBox {
     pub async fn start(cfg: Config, store: Arc<Store>, tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> Result<Arc<ToolBox>> {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).connect_timeout(Duration::from_secs(3)).build()?;
         let tools = load_tools(&cfg, &store, &client).await?;
-        let tb = Arc::new(ToolBox { tools: RwLock::new(Arc::new(tools)) });
+        let tb = Arc::new(ToolBox { tools: RwLock::new(Arc::new(tools)), client: client.clone() });
         let t = tb.clone();
         tasks.push(tokio::spawn(async move {
             loop {
@@ -523,6 +524,51 @@ fn other_status(why: &str) -> Option<u16> {
 }
 
 /// The invocation body a tool server receives (rap_protocol::RapInvocation).
+/// Result of attempting a synchronous inline RAP invocation (`sync: true`).
+pub enum InlineOutcome {
+    /// Server returned 200 OK {"status": "completed", "result": ...} (or a non-retryable 4xx error).
+    Completed(String),
+    /// Server accepted the invocation (202 Accepted or legacy 200 without status=completed); result will arrive via callback.
+    Accepted,
+    /// Transient transport/5xx/429 failure: queue the Invocation for durable Dispatcher retry.
+    Retry(Invocation),
+}
+
+/// Attempt a synchronous RAP invocation (`sync: true`, 6s timeout).
+/// On 200 OK with `status == "completed"`, returns the tool result inline so the slice continues on the same warm GPU slot.
+/// On 202 Accepted, returns `Accepted` so the caller records `meta.pending` without queuing a duplicate Dispatcher POST.
+pub async fn try_invoke_inline(client: &reqwest::Client, cfg: &Config, inv: Invocation) -> InlineOutcome {
+    let mut body = inv.body.clone();
+    if let Some(m) = body.as_object_mut() {
+        m.insert("sync".into(), json!(true));
+    }
+    let req = with_bearer(client.post(&inv.endpoint).json(&body).timeout(Duration::from_secs(6)), cfg, &inv.endpoint);
+    match req.send().await {
+        Ok(r) if r.status() == reqwest::StatusCode::OK => {
+            if let Ok(v) = r.json::<Value>().await {
+                if v.get("status").and_then(Value::as_str) == Some("completed") {
+                    if let Some(text) = v.get("result").or_else(|| v.get("text")).and_then(Value::as_str) {
+                        return InlineOutcome::Completed(text.to_owned());
+                    }
+                }
+            }
+            InlineOutcome::Accepted
+        }
+        Ok(r) if r.status().is_success() => InlineOutcome::Accepted,
+        Ok(r) if r.status().is_client_error() && r.status() != reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            InlineOutcome::Completed(format!("Error invoking {}: HTTP {}", inv.endpoint, r.status()))
+        }
+        Ok(r) => {
+            tracing::warn!("inline RAP {} returned HTTP {}; falling back to async dispatcher", inv.endpoint, r.status());
+            InlineOutcome::Retry(inv)
+        }
+        Err(e) => {
+            tracing::warn!("inline RAP {} failed ({e}); falling back to async dispatcher", inv.endpoint);
+            InlineOutcome::Retry(inv)
+        }
+    }
+}
+
 pub fn invocation(thread: &str, call: &str, provider_call_id: Option<&str>, operation: &str, arguments: Value, callback_url: &str) -> Value {
     json!({
         "operation": operation,
