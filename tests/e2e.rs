@@ -14,6 +14,8 @@ struct FakeModel {
     calls: AtomicUsize,
     /// the next notes answer is cut off (finish_reason length)
     cut_notes: AtomicBool,
+    /// a reasoning model: thinking before the notes costs this many tokens of the request's max_tokens (0: none)
+    think_tokens: std::sync::atomic::AtomicU64,
     /// the next /steer answers after 3 s (a slice is cancelled while it checks a commission's steering)
     slow_steer: AtomicBool,
     bodies: std::sync::Mutex<Vec<Value>>,
@@ -68,6 +70,11 @@ async fn completions(State(m): State<Arc<FakeModel>>, Json(body): Json<Value>) -
     if content.starts_with("Stop working and refocus") {
         // the refocus ask: notes name how many messages they replace and the focus
         let focus = content.split("The focal point to write around: ").nth(1).map(|f| f.lines().next().unwrap_or("").to_owned());
+        let think = m.think_tokens.load(Ordering::Relaxed);
+        if think > 0 && body["max_tokens"].as_u64().unwrap_or(0) <= think {
+            // the thinking used the whole cap: no notes, finish_reason length, as the real node answered
+            return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant", "content": "", "reasoning_content": "hmm ".repeat(2000)}, "finish_reason": "length"}], "usage": {"prompt_tokens": 1}})));
+        }
         let cut = m.cut_notes.swap(false, Ordering::Relaxed);
         let text = format!("NOTES over {} messages{}{}", msgs.len() - 1, focus.map(|f| format!(" focus={f}")).unwrap_or_default(), if cut { " (cut" } else { "" });
         return (axum::http::StatusCode::OK, Json(json!({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": if cut { "length" } else { "stop" }}], "usage": {"prompt_tokens": 1}})));
@@ -266,7 +273,7 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    let model = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
+    let model = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
     let model_url = serve(Router::new().route("/health", get(health)).route("/v1/chat/completions", post(completions)).route("/cache/export", post(export)).route("/cache/import", post(import)).route("/cache/probe", post(probe)).route("/steer", get(steer_list)).with_state(model.clone())).await;
     let tools = Arc::new(FakeTools { base: String::new(), invocations: AtomicUsize::new(0) });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1189,7 +1196,7 @@ async fn strixfold_health(State(m): State<Arc<FakeModel>>) -> Json<Value> {
 async fn a_goldfish_of_a_model_expert_runs_only_on_nodes_serving_that_model() {
     let mut h = harness().await;
     // a second node the way StrixFold answers: its own /health shape, no cache routes, another model
-    let sf = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
+    let sf = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(0), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(None), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
     let sf_url = serve(Router::new().route("/health", get(strixfold_health)).route("/v1/chat/completions", post(completions)).with_state(sf.clone())).await;
     h.cfg.nodes.push(sf_url.clone());
     h.cfg.node_meta.insert(sf_url.clone(), freefitty::config::NodeMeta { model: Some("dsv41".into()), context_length: Some(131072), grant: Some(false), shared_messages: Some(true), ..Default::default() });
@@ -1452,7 +1459,7 @@ async fn a_persona_needs_its_vector_on_every_node() {
     h.cfg.commission_steer = true;
     *h.model.steer_list.lock().unwrap() = Some(json!({"vectors": [{"name": "villain24", "layer": 24}]}));
     // a second node that holds no vectors: villain24 is not on every node
-    let other = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(2), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(Some(json!({"vectors": []}))), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
+    let other = Arc::new(FakeModel { fail: AtomicBool::new(false), busy: AtomicUsize::new(2), calls: AtomicUsize::new(0), cut_notes: AtomicBool::new(false), think_tokens: std::sync::atomic::AtomicU64::new(0), slow_steer: AtomicBool::new(false), bodies: std::sync::Mutex::new(Vec::new()), kv: std::sync::Mutex::new(None), imports: std::sync::Mutex::new(Vec::new()), short_first: AtomicBool::new(false), probe_tokens: std::sync::atomic::AtomicU64::new(u64::MAX), steer_list: std::sync::Mutex::new(Some(json!({"vectors": []}))), refuse_steer: AtomicBool::new(false), steer_fail: AtomicBool::new(false) });
     let other_url = serve(Router::new().route("/health", get(health)).route("/steer", get(steer_list)).with_state(other.clone())).await;
     h.cfg.nodes.push(other_url);
     let r = freefitty::start(h.cfg.clone()).await.unwrap();
@@ -2325,5 +2332,28 @@ async fn a_routine_run_hands_off_to_its_owner_when_it_finds_something() {
     assert_eq!(done["last_result"], "done: Handed off to agent-h.", "{done}");
     let run = api.get(&format!("/threads/agent-h.rt-watch-{}-1", id.trim_start_matches("r-"))).await;
     assert_eq!(run["tools"], json!(["echo", "hand_off"]), "a run gets hand_off whatever its owner has");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refocus_thinking_has_its_own_headroom_beside_the_notes() {
+    let mut h = harness().await;
+    h.cfg.compaction = true;
+    h.cfg.compact_at_tokens = 0;
+    h.cfg.compact_keep_messages = 2;
+    // the notes budget is the default 2048 tokens; a reasoning model thinks for 5000 before it writes a word
+    h.model.think_tokens.store(5000, Ordering::Relaxed);
+    let r = freefitty::start(h.cfg.clone()).await.unwrap();
+    let api = Api::new(&r);
+    let t = "refocus-think";
+    for i in 0..4 { api.say(&format!("turn {i}"), Some(t)).await; api.output(t, 10).await.unwrap(); }
+    api.post(&format!("/threads/{t}/compact"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let th = api.get(&format!("/threads/{t}")).await;
+    assert_eq!(th["compaction"]["count"], 1, "the notes were written although the thinking passed the notes-only budget: {th}");
+    let caps: Vec<u64> = h.model.bodies.lock().unwrap().iter()
+        .filter(|b| b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().is_some_and(|c| c.starts_with("Stop working and refocus")))
+        .map(|b| b["max_tokens"].as_u64().unwrap()).collect();
+    assert_eq!(caps, vec![h.cfg.compact_summary_tokens + h.cfg.compact_reasoning_tokens], "one refocus request, capped at notes + thinking");
     r.shutdown().await;
 }

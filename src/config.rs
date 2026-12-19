@@ -213,6 +213,10 @@ pub struct Config {
     /// Cap on the notes the model writes.
     #[serde(default = "d_summary_tokens")]
     pub compact_summary_tokens: u64,
+    /// Headroom for a reasoning model's thinking in the refocus request, beside the notes: the request's max_tokens is
+    /// compact_summary_tokens + this, so a long think cannot leave the notes no room.
+    #[serde(default = "d_reasoning_tokens")]
+    pub compact_reasoning_tokens: u64,
     /// Seconds before an accepted-but-unanswered external RAP tool call is failed as orphaned (0 = disabled).
     #[serde(default = "d_pending_tool_timeout_s")]
     pub pending_tool_timeout_s: u64,
@@ -374,6 +378,7 @@ fn d_artifact_total_mib() -> u64 { 16 }
 fn d_artifact_ttl_days() -> u64 { 7 }
 fn d_artifact_keep_gens() -> usize { 3 }
 fn d_summary_tokens() -> u64 { 2048 }
+fn d_reasoning_tokens() -> u64 { 8192 }
 fn d_pending_tool_timeout_s() -> u64 { 180 }
 fn d_pending_job_timeout_s() -> u64 { 3600 }
 fn d_scale() -> f64 { 1.3 }

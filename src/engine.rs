@@ -1180,7 +1180,7 @@ impl Engine {
         // unsteered: the notes are stored text the thread will believe, so memory stays separate from voice (a
         // persona's steering never colors what a later freeze of these notes bakes in). The cost: the node reads
         // this view without the steered cache.
-        let mut body = json!({"model": self.model_of(meta), "messages": messages, "tools": defs, "tool_choice": "none", "max_tokens": self.cfg.compact_summary_tokens, "stream": false});
+        let mut body = json!({"model": self.model_of(meta), "messages": messages, "tools": defs, "tool_choice": "none", "max_tokens": self.cfg.compact_summary_tokens + self.cfg.compact_reasoning_tokens, "stream": false});
         // under scope "prefix" the generation is plain by construction, so the refocus keeps the steering fields and
         // the node serves the view from the expert's cached (steered) reading instead of reading it again
         if let Some(e) = meta.expert.as_ref().and_then(|k| self.store.expert(k).ok().flatten()) {
@@ -1208,7 +1208,9 @@ impl Engine {
                 let reasoning = turn.message.get("reasoning_content").or(turn.message.get("reasoning")).and_then(|r| r.as_str()).map(|r| r.len()).unwrap_or(0);
                 return Ok(Refocused::Failed(format!("refocus: the model wrote no notes (finish_reason {:?}, {calls} tool call(s), {reasoning} chars of reasoning)", turn.finish_reason)));
             }
-            let cut_short = turn.finish_reason.as_deref() == Some("length");
+            // the cap now also covers the model's thinking, so a finish_reason of "length" is not the only sign of notes past
+            // their budget: measure them (about four characters a token) and ask again at half length the same way
+            let cut_short = turn.finish_reason.as_deref() == Some("length") || content.len() as u64 / 4 > self.cfg.compact_summary_tokens;
             summary = content;
             if !cut_short { truncated = false; break; }
             truncated = true;

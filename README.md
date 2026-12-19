@@ -183,7 +183,7 @@ The sections below explain each one; this is the list, with defaults.
 | `keep_images` | 4 | images shown as pictures |
 | `page_results_after_turns`, `page_results_min_bytes`, `page_results_batch` | 4, 500, 32 | paging old tool results |
 | `est_scale_default` | 1.3 | tokens per bytes/4 before a node has counted |
-| `compaction`, `compact_at_tokens`, `compact_keep_messages`, `compact_summary_tokens`, `compact_prompt_file` | off, 0 (off), 2, 2048, built-in | refocusing |
+| `compaction`, `compact_at_tokens`, `compact_keep_messages`, `compact_summary_tokens`, `compact_reasoning_tokens`, `compact_prompt_file` | off, 0 (off), 2, 2048, built-in | refocusing |
 | `experts_dir`, `warm_on_start` | none, none | expert definitions, and the ones put into every node at boot |
 | `commission_steer`, `max_steer_scale` | off, 8 | whether a commissioned expert may steer, and how hard |
 | `read_roots` | none | where paths a model names may be read |
